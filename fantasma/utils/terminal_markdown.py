@@ -25,6 +25,20 @@ class Notice(str):
         return value
 
 
+class ThoughtMessage(str):
+    """Model reasoning for one step; the console shows a one-line summary unless details are on."""
+    seconds = 0.0
+
+    def __new__(cls, text, seconds=0.0):
+        value = super().__new__(cls, text)
+        value.seconds = seconds
+        return value
+
+
+class StepText(MarkdownMessage):
+    """What the model said between tool calls (not its final answer)."""
+
+
 def warning(text):
     return Notice(text, 'warning')
 

@@ -35,8 +35,12 @@ your first plain-text request. Controls such as `/status` do not call a model.
 
 ## Inspecting context
 
-Ctrl+G opens/closes the read-only context panel. Escape closes either inspector;
-Ctrl+O switches to tool activity. Ctrl+G focuses the panel at the top. PgUp/PgDn or Ctrl+U/D scroll it; Left/Right or F5/F6 cycle views. Tab returns to the input without closing the panel.
+Ctrl+G opens the inspector, a read-only panel with a visible tab bar:
+**Overview · Calls · Messages · Reasoning · Prompt · Tool schemas · Memory · Plan · Goal**.
+Left/Right (or Tab/Shift+Tab) switch tabs, Up/Down and PgUp/PgDn scroll, and
+Escape or Ctrl+G closes it. Typing while the inspector is focused goes straight
+to the message box, so you never lose keystrokes. Ctrl+G reopens on the last tab.
+Each tab is also reachable by command:
 
 | Command | View |
 | --- | --- |
@@ -136,17 +140,31 @@ code blocks in the terminal. Piped output preserves the Markdown source.
 
 Interactive sessions hide diagnostic console logs by default, while retaining
 logs under `data/logs/`. Responses and actionable session errors remain visible.
-In a terminal, an animated ghost-themed status bar rotates playful phrases while
-showing elapsed time. During tool execution it displays the actual tool name.
-Tool activity is visible even with diagnostics disabled:
+In a terminal the conversation narrates each run, even with diagnostics
+disabled. Every model step shows its reasoning (when the provider returns it),
+what the model says before acting, and one block per tool call that updates in
+place from running to its result:
 
 ```text
-  ↳ #1 http_fetch · example.test
-  ✓ #1 http_fetch · done · 0.3s
+∴ Thought for 8s · The form posts to /api/login; check whether it rate limits…
+I'll fetch the login page first.
+● http_request GET shop.example.test/login  #1
+  ⎿ 200 · 14.2 KB · 0.4s
+● http_request POST shop.example.test/api/login  #2
+  ⎿ ✗ HTTP 429 Too Many Requests · 0.2s
 ```
 
-Failures use `✗`. Previews omit raw arguments and output, including URL credentials
-and query strings. Tool results remain available to the agent and diagnostic logs.
+Call headers show what the call targets (method, host and path, a search query,
+a CVE, a container command) without credentials, query strings or bodies. Result
+lines summarize status codes, sizes, result counts and exit codes; failures show
+their redacted reason. **Ctrl+O** expands everything in place: full reasoning and
+every call's input and result. Press it again to collapse. The status bar shows
+the real phase: `Thinking (model) · 42s · step 3 · 4 tools`, or the running tool.
+
+`/export` writes the conversation (fully expanded) as Markdown and a JSONL trace
+with one record per model step (reasoning, text, tool calls, usage, timing) and
+per tool call, under `data/sessions/exports/`. Exports may contain sensitive tool
+output; they stay on your machine.
 The input prompt stays editable while activity updates; use `/stop` or Ctrl+C to
 cancel active work. Ctrl+D closes the session when the draft is empty. Piped input uses plain text with
 no animation. The playful phrases are waiting indicators, not claims about
@@ -154,18 +172,12 @@ specific actions or access to the model's internal reasoning.
 
 Inspect activity without enabling debug logs:
 
-- `/peek`: current phase, all running tool calls, and the five most recent completed calls.
-- `/peek 3`: inputs, result/error, status, and timing for call #3.
-- `Ctrl+O`: open/close the live inspector panel, preserving your input draft.
-  Escape or `/peek off` also closes it. The panel opens at the tail and follows
-  new output until its pane is focused. Tab focuses the pane for scrolling;
-  F5/F6 select previous/next retained calls, including a latest-activity view.
-  Long lines wrap to the panel width.
-- `/peek on` or `/peek off`: explicitly enable or disable live details.
+- `Ctrl+O`: show or hide every call's input and result inline in the conversation.
+- `Ctrl+G` then `→`: the **Calls** tab lists every retained call in full, newest last.
+- `/peek 3`: open the Calls tab on call #3 (the number shown after each call header).
+- `/peek off` or Escape: close the inspector.
 
-In a terminal, `/peek` and `/peek ID` open the same collapsible panel. Details
-are rendered in place rather than appended to scrollback. Plain/piped sessions
-print snapshots; closing inspection stops expanded output without reprinting it.
+Plain/piped sessions print snapshots instead of the full-screen views.
 
 The inspector retains recent calls in memory (up to 100 completed calls plus
 active calls). Each input/result preview is capped at 4,000 characters; oversized previews
@@ -221,10 +233,10 @@ Recognized network-capable tools are blocked until scope is configured.
 | `/status` | Shows scope, estimated spend and finding count |
 | `/steer TEXT` | Queues guidance while busy; starts a request if idle |
 | `/interrupt TEXT` | Cancels current work, waits for cleanup, then starts the replacement |
-| `/context [VIEW]`, Ctrl+G | Inspect conversation, model input, instructions, tools and shared memory |
-| `/peek [ID]` | Opens the tool inspector; selects a call by ID |
-| `Ctrl+O`, `Escape`, `/peek off` | Toggle inspection / close it / close it |
-| `/peek on`, PgUp/PgDn | Enable inspection / scroll terminal details |
+| `/context [VIEW]`, Ctrl+G | Open the inspector (overview, calls, messages, reasoning, prompt, tools, memory, plan, goal) |
+| `/peek [ID]` | Open the inspector's Calls tab, optionally on one call |
+| `Ctrl+O` | Show or hide full reasoning and tool inputs/results inline |
+| `/export` | Write the transcript and a step-by-step JSONL trace to `data/sessions/exports/` |
 | `/save`, `/session` | Save immediately / show the session ID and resume command |
 | `/continue` | Restart an interrupted request with saved context; waits if work is running |
 | `/stop` | Cancels active work, clears queued redirects and returns to the session |
@@ -296,27 +308,27 @@ appears after plain-text exits; plain piped input and `TERM=dumb` keep text outp
 | Ctrl+X | Send the draft as an interrupt-and-replace request |
 | Ctrl+C | Stop work, keeping the draft and session |
 | Ctrl+D in composer with empty draft | Close the session |
-| Tab / Shift+Tab | Move focus between conversation, inspector and composer |
-| Tab on a slash command | Show command completions |
-| F2 / Ctrl+O | Toggle tool inspector |
-| F3 / Ctrl+G | Toggle context inspector |
-| F5 / F6 or Left / Right in inspector | Select previous/next tool call or context view |
-| PageUp / PageDown | Scroll focused inspector, or conversation otherwise |
-| Ctrl+U / Ctrl+D in conversation or inspector | Scroll up / down without Page keys |
-| Ctrl+End or Ctrl+L | Follow latest conversation output and return to composer |
-| Escape | Close inspector and return to composer |
+| Up / Down in composer | Recall previous / next sent message |
+| `/` or Tab on a slash command | Show command completions with descriptions |
+| Ctrl+O (F2) | Show or hide details: full reasoning and tool inputs/results inline |
+| Ctrl+G (F3) | Open or close the inspector |
+| Left / Right, Tab / Shift+Tab in inspector | Switch inspector tab |
+| Up / Down, PageUp / PageDown in inspector | Scroll the inspector |
+| PageUp / PageDown, Shift+Up / Shift+Down | Scroll the conversation; the composer keeps focus |
+| Ctrl+L or Ctrl+End | Jump back to the latest output |
+| Escape | Close the inspector (or a completion menu) |
+| Typing in the inspector | Returns to the composer with your keystrokes |
 
-On macOS, hints use shortcuts that do not require function keys or configuring
-Option as Meta: **Ctrl+O** opens/focuses tools, **Ctrl+G** opens/focuses context,
-**Left/Right** selects inspector entries, **Ctrl+U/D** scrolls the focused reading
-pane, **Ctrl+L** returns to the latest conversation and composer, and **Ctrl+J**
-inserts a newline. These alternatives also work on Linux. Ctrl means Control (⌃),
+The footer shows only the keys that apply right now: idle, while the agent
+works (Enter steers, Ctrl+X replaces, Ctrl+C stops), or while the inspector is
+focused. On macOS, shortcuts avoid function keys and Option-as-Meta:
+**Ctrl+O** details, **Ctrl+G** inspector, **Shift+Up/Down** (or Fn+Up/Down)
+scrolls, **Ctrl+L** returns to the latest output, and **Ctrl+J** inserts a newline. These alternatives also work on Linux. Ctrl means Control (⌃),
 not Command (⌘). Command shortcuts such as copy/paste remain managed by the
 terminal application; Fantasma does not change your terminal's key mappings.
 Option+Enter depends on the terminal sending an Escape-prefixed Enter; Ctrl+J
-is the alternative when it does not. Opening an inspector focuses it; Tab returns
-to the composer without closing it, and Escape closes it. Ctrl+D scrolls while
-reading a pane and only exits from an empty composer.
+is the alternative when it does not. Ctrl+D scrolls the inspector while it is
+focused and only exits from an empty composer.
 
 Console text inherits your terminal’s foreground/background palette in both light
 and dark themes. Headers and selections use reverse video; Markdown keeps

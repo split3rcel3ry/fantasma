@@ -10,8 +10,8 @@ import sys
 from fantasma.agents.messaging import MessageBus, TaskAssignment
 from fantasma.agents.pentester import PenTesterAgent
 from fantasma.agents.llm_config import create_llm_for_agent
-from fantasma.utils.terminal_markdown import (MarkdownMessage, Notice, TerminalBanner, error,
-                                              success, terminal_write, warning)
+from fantasma.utils.terminal_markdown import (MarkdownMessage, Notice, StepText, TerminalBanner,
+                                              ThoughtMessage, error, success, terminal_write, warning)
 from fantasma.config import get_settings
 from fantasma.cost.tracker import CostTracker
 from fantasma.memory.shared import SharedMemory
@@ -122,12 +122,13 @@ COMMANDS = (
     ('/stop', '', 'Cancel current work and stay in the session'),
     ('/context', '[VIEW]', 'Inspect model input, prompt, tools, memory (Ctrl+G)'),
     ('/peek', '[ID|on|off]', 'Inspect tool inputs/results (Ctrl+O)'),
+    ('/export', '', 'Write the transcript and a step-by-step trace to files'),
     ('/session', '', 'Show session ID and resume command'),
     ('/save', '', 'Save the current session'),
     ('/help', '', 'Show this help'),
     ('/quit', '', 'Cancel current work and close the session'),
 )
-CONTEXT_VIEWS = ('overview', 'messages', 'tools', 'prompt', 'memory', 'plan', 'reasoning', 'goal', 'off')
+CONTEXT_VIEWS = ('overview', 'calls', 'messages', 'reasoning', 'prompt', 'tools', 'memory', 'plan', 'goal', 'off')
 
 
 def _help_text():
@@ -143,14 +144,15 @@ While work runs, new text steers it before the next model step.
 |---|---|
 | `Enter` / `Ctrl+J` | Send / new line |
 | `↑` / `↓` | Previous / next message you sent |
-| `Tab` | Complete a `/command`, otherwise move focus |
-| `Ctrl+O` / `Ctrl+G` | Tool details / model context inspector |
-| `←` / `→` | Select item in the inspector |
-| `Ctrl+U` / `Ctrl+D` | Scroll up / down |
+| `Tab` | Complete a `/command` |
+| `Ctrl+O` | Show or hide details: full reasoning and every tool's input and result |
+| `Ctrl+G` | Open or close the inspector (calls, model context, prompt, memory…) |
+| `←` / `→` | Switch inspector tab |
+| `PgUp` / `PgDn`, `Shift+↑` / `Shift+↓` | Scroll the conversation while you type |
 | `Ctrl+L` | Jump to latest |
 | `Ctrl+X` | Replace current work with your draft |
 | `Ctrl+C` | Stop current work (keeps your draft) |
-| `Esc` | Close the inspector |
+| `Esc` | Close the inspector; typing also returns to the chat |
 
 Ctrl means Control (⌃ on Mac), not Command."""
 
@@ -259,6 +261,7 @@ class InteractiveSession:
         self.activity.context_reader = self.context_inspector.render
         self.live_terminal = False
         self.pending_steering = []
+        self.trace = []
         self.store = None
         self.session_id = None
         self.saved_history = []
@@ -339,8 +342,57 @@ class InteractiveSession:
         self.activity.llm_finished(*args)
         self.save()
 
+    def model_exchange(self, agent, model, messages, response, duration_ms):
+        """Narrate one model step: its reasoning, and any text it wrote before calling tools."""
+        import re
+        content = (response.get('content') or []) if isinstance(response, dict) else []
+        def field(block, name):
+            return block.get(name) if isinstance(block, dict) else getattr(block, name, None)
+        texts = [field(b, 'text') or '' for b in content if field(b, 'type') == 'text']
+        calls = [field(b, 'name') for b in content if field(b, 'type') == 'tool_use']
+        thinking = (response.get('thinking') or response.get('reasoning_content') or '') if isinstance(response, dict) else ''
+        strip = lambda t: re.sub(r'<tool_call>.*?</tool_call>|<function=\w+>.*?</function>', '', str(t), flags=re.DOTALL).strip()
+        thinking = strip(thinking)
+        said = strip('\n'.join(texts))
+        self.trace.append({'type': 'model', 'step': self.activity.model_calls, 'model': str(model),
+                           'duration_ms': duration_ms, 'messages': messages if isinstance(messages, int) else len(messages),
+                           'thinking': thinking, 'text': said, 'tool_calls': calls,
+                           'usage': response.get('usage') if isinstance(response, dict) else None})
+        if not self.live_terminal:
+            return
+        if thinking:
+            self.write(ThoughtMessage(thinking[:20000], duration_ms / 1000))
+        # A step without tool calls is the final answer, which ask() reports once.
+        if said and calls:
+            self.write(StepText(said[:20000]))
+
+    def export(self):
+        """Write a readable transcript and a JSONL trace next to the session file."""
+        from pathlib import Path
+        from datetime import datetime, timezone
+        directory = (self.store.directory if self.store else Path('data/sessions')) / 'exports'
+        directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+        stamp = datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')
+        name = f'{self.session_id or "session"}-{stamp}'
+        transcript = directory / f'{name}-transcript.md'
+        trace = directory / f'{name}-trace.jsonl'
+        lines = [f'# Fantasma session {self.session_id or ""}', '',
+                 f'Profile: {self.profile.name} · Model: {" / ".join(self.model_label())} · '
+                 f'Scope: {", ".join(self.scope) or "none"} · Spend: ${self.cost.get_total():.4f}', '']
+        for kind, item in getattr(self, 'transcript_items', lambda: [])():
+            lines.append(item)
+            lines.append('')
+        transcript.write_text('\n'.join(lines), encoding='utf-8')
+        records = list(self.trace) + [{'type': 'tool', **{k: v for k, v in c.items() if k != 'signature'}}
+                                      for c in self.activity.calls]
+        trace.write_text('\n'.join(json.dumps(r, ensure_ascii=False, default=str) for r in records) + '\n',
+                         encoding='utf-8')
+        return transcript, trace
+
     def tool_finished(self, call):
         self.activity.tool_finished(call)
+        self.trace.append({'type': 'tool_result', 'name': call.tool_name, 'duration_ms': call.duration_ms,
+                           'error': call.error})
         self.save()
 
     @staticmethod
@@ -397,6 +449,7 @@ class InteractiveSession:
         self.agent.on_context_snapshot = self.context_inspector.capture
         self.agent.on_llm_start = self.activity.llm_started
         self.agent.on_llm_call = self.model_finished
+        self.agent.on_llm_exchange = self.model_exchange
         self.set_scope(self.scope)
 
     async def review_goal(self, goal, proposal):
@@ -615,6 +668,12 @@ class InteractiveSession:
                 self.write('Usage: /goal [set OBJECTIVE|pause|resume|clear]')
         elif text == '/session':
             self.write(f'Session: {self.session_id or "not persisted"}\nResume: fantasma full --resume-session {self.session_id or "ID"}')
+        elif text == '/export':
+            try:
+                transcript, trace = self.export()
+                self.write(success(f'Exported transcript: {transcript}\nTrace (one JSON object per step): {trace}'))
+            except OSError as exc:
+                self.write(error(f'Export failed: {exc}'))
         elif text == '/save':
             if self.save():
                 self.write(f'Session saved: {self.session_id}')
@@ -636,10 +695,10 @@ class InteractiveSession:
             view = text[len('/context'):].strip() or 'overview'
             if view == 'off':
                 self.activity.set_inspection(False)
-            elif view in ('overview', 'messages', 'tools', 'prompt', 'memory', 'plan', 'reasoning', 'goal') or view.isdigit():
+            elif view in CONTEXT_VIEWS or view.isdigit():
                 self.activity.open_context(view)
             else:
-                self.write('Usage: /context [messages|N|tools|prompt|memory|plan|reasoning|goal|off]')
+                self.write(error('Usage: /context [' + '|'.join(CONTEXT_VIEWS[:-1]) + '|N|off]'))
         elif text == '/peek' or text.startswith('/peek '):
             argument = text[5:].strip()
             if argument in ('on', 'off'):

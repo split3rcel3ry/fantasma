@@ -66,6 +66,7 @@ class ContextInspector:
                 f'Spend: ${s.cost.get_total():.4f} / ${s.budget:.2f}\n'
                 f'{len(messages)} messages · {chars:,} content characters · {len(self.tools)} tool schemas\n'
                 f'{s.memory.findings_count} findings · {len(s.memory._entries)} shared notes\n'
-                'Views: /context messages | /context N | /context tools\n'
-                '       /context prompt | /context memory | /context plan | /context reasoning | /context goal\n'
-                'Read-only previews; redacted and bounded. Reasoning view shows only provider-returned text.')
+                '\n'
+                '←/→ switch tabs: Calls (every tool input/result) · Messages (what the model was sent;\n'
+                '/context N opens one) · Reasoning · Prompt · Tool schemas · Memory · Plan · Goal\n'
+                'Read-only previews; redacted and bounded. Reasoning shows only provider-returned text.')
