@@ -15,9 +15,10 @@ RUN git clone --depth 1 --branch v3.88.0 https://github.com/trufflesecurity/truf
     cd /tmp/trufflehog && go build -o /go/bin/trufflehog . && \
     rm -rf /tmp/trufflehog
 
-# Betterleaks requires Go 1.25+
-FROM golang:1.25-bookworm AS betterleaks-builder
-RUN go install github.com/betterleaks/betterleaks@latest
+# Betterleaks v1.10+ requires Go 1.26. Pinned: @latest broke the build when it
+# raised its Go requirement past the builder image.
+FROM golang:1.26-bookworm AS betterleaks-builder
+RUN go install github.com/betterleaks/betterleaks@v1.10.1
 
 FROM ubuntu:24.04
 
