@@ -138,6 +138,9 @@ class OllamaProvider(LLMProvider):
     def _parse_chat_response(self, response: dict) -> dict:
         """Parse an Ollama chat response into the standard agent format."""
         msg = response["message"]
+        # ollama>=0.4 returns pydantic Message objects; normalize to a plain dict
+        if hasattr(msg, "model_dump"):
+            msg = msg.model_dump(exclude_none=True)
         thinking = msg.get("thinking", "") or ""
         content = []
         raw_text = msg.get("content", "") or ""
