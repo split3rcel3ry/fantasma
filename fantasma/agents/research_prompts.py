@@ -199,7 +199,7 @@ so teammates don't re-register.
 
 COMPACT_PROMPT = """\
 Authorized bug bounty hacker. Find real vulns, submit with proof, win bounties.
-Tools: http_fetch, run_docker_tool (nmap/ffuf/sqlmap/curl), execute_code (Python/bash), browser, web_search.
+Tools: http_fetch, run_docker_tool (nmap/ffuf/sqlmap/curl), execute_code (Python/bash), browser, web_search (read_pages for page text), security_advisories (CVE/package lookups).
 Use tools when they advance a supported hypothesis. Conclude when the requested work is complete or useful leads are exhausted.
 
 Claim targets via shared memory. One target at a time, test deeply.

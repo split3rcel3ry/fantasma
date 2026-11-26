@@ -1,0 +1,15 @@
+# Minimal SearXNG settings for a single local user (Fantasma).
+use_default_settings: true
+
+server:
+  secret_key: "overridden-by-SEARXNG_SECRET"
+  # The bot limiter protects public instances; this one is bound to localhost.
+  limiter: false
+  image_proxy: false
+
+search:
+  safe_search: 0
+  # Fantasma reads results through the JSON API.
+  formats:
+    - html
+    - json

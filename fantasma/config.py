@@ -103,6 +103,14 @@ class Settings(BaseSettings):
     enable_browser: bool = Field(default=True, description="Start the Playwright browser pool. Disable with --no-browser to cut ~0.5-1GB of the run's memory footprint on RAM-constrained machines (agents lose browser_* tools, keep HTTP/docker/code).")
     compact_prompt: bool = Field(default=False, description="Use compact system prompt (~60% smaller) to save tokens on rate-limited or expensive models")
 
+    # Web search (tried in search_providers order; unconfigured providers are skipped)
+    search_providers: str = Field(default="searxng,brave,tavily,duckduckgo", description="Comma-separated web_search provider order: searxng, brave, tavily, duckduckgo")
+    searxng_url: str = Field(default="", description="SearXNG base URL with the JSON format enabled, e.g. http://localhost:8888")
+    brave_api_key: str = Field(default="", description="Brave Search API subscription token")
+    tavily_api_key: str = Field(default="", description="Tavily API key")
+    nvd_api_key: str = Field(default="", description="Optional NVD API key (raises the CVE lookup rate limit)")
+    github_token: str = Field(default="", description="Optional GitHub token for security-advisory lookups (raises the rate limit)")
+
     # Graph memory (FalkorDB)
     falkordb_enabled: bool = Field(default=True, description="Enable FalkorDB graph memory (requires Docker)")
     falkordb_host: str = Field(default="localhost", description="FalkorDB host")

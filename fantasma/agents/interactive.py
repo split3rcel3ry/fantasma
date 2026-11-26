@@ -82,8 +82,8 @@ class InteractivePentester(PenTesterAgent):
                 f"\n\nUser request:\n{assignment.context}")
 
     def _check_scope_claim(self, tool_name, params):
-        # Search only visits the fixed public search engine, never a target.
-        if tool_name == "web_search":
+        # Search and advisory lookups only call fixed public services, never a target.
+        if tool_name in ("web_search", "security_advisories"):
             return None
         if not self._allowed_domains:
             return "No target scope configured. Ask the user to set /scope before using tools."
@@ -533,7 +533,7 @@ class InteractiveSession:
         self.save()
         self.activity.begin()
         if not self.scope:
-            self.write(warning('No scope set — the agent can only use web search; every target tool is blocked.\n'
+            self.write(warning('No scope set — the agent can only search the web and look up advisories; every target tool is blocked.\n'
                                'Add targets with /scope HOST (for example /scope example.com).'))
         if not self.live_terminal:
             self.write('Thinking… 👻 Consulting the packet spirits. (/stop to cancel)')

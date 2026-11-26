@@ -372,40 +372,24 @@ reasoning is model-generated context, not verified evidence. Providers may
 return summaries, opaque data, or no reasoning at all; Fantasma cannot recover
 internal reasoning the provider does not expose.
 
-## Browser-based web search
+## Web search
 
-`web_search` uses headless Playwright Chromium to read DuckDuckGo's HTML search
-page. No search API or API key is required. Browser support is enabled by default;
-set `ENABLE_BROWSER=true` if you previously disabled it, and install Chromium:
-
-```bash
-python -m playwright install chromium
-```
+`web_search` queries SearXNG, Brave or Tavily — whichever is configured, in
+`SEARCH_PROVIDERS` order — and falls back to headless-browser DuckDuckGo, which
+is usually blocked. `security_advisories` looks up CVEs and package advisories
+in NVD and GitHub. Setup, filters and page reading are covered in
+[web search](search.md).
 
 Example tool arguments:
 
 ```json
-{"query": "Python asyncio TaskGroup official documentation", "max_results": 5}
+{"query": "JWT alg none bypass", "site": "portswigger.net", "read_pages": 2}
 ```
 
-Queries must be nonempty and at most 500 characters. `max_results` accepts 1–10
-(default 5). Results contain titles, URLs and short snippets, with duplicates
-removed. Search uses a temporary tab and closes it afterward, leaving the agent's
-current page intact. Agents without an existing browser session create and close
-a temporary browser pool. Disabling browser support makes search unavailable.
-
-Search performs one navigation with a 20-second navigation timeout and a
-25-second overall operation timeout. Challenges/rate limits return `blocked`;
-unrecognized markup returns `unrecognized_page`, not a misleading empty result.
-There are no automatic retries or CAPTCHA bypasses. Search-engine markup can
-change, and public engines can block automated browsing.
-
-Search sends the query to a public engine: do not include credentials or private
-information. Results are untrusted references, not proof of a vulnerability.
-Public search does not require target scope; following URLs with other tools
-still uses those tools' existing scope checks. Nuclei remains available through
-Docker and the scanner toolset, but agent prompts and Docker examples no longer
-recommend or prescribe it.
+Search sends the query to a public service: do not include credentials or
+private information. Results and page text are untrusted references, not proof
+of a vulnerability. Search and advisory lookups do not require target scope;
+following URLs with other tools still uses those tools' scope checks.
 
 ## Investigation objective
 

@@ -76,8 +76,10 @@ class BrowserSession:
             "status": status,
         }
 
-    async def search(self, query, max_results=5):
+    async def search(self, query, max_results=5, time_range=None):
         from fantasma.utils.browser_search import search
+        if time_range:
+            return await search(self._context, query, max_results, time_range)
         return await search(self._context, query, max_results)
 
     async def back(self) -> dict:

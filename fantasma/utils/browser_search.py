@@ -4,7 +4,7 @@ from contextlib import suppress
 from urllib.parse import urlencode, urlsplit, parse_qs
 
 
-async def search(context, query, max_results=5):
+async def search(context, query, max_results=5, time_range=None):
     if not isinstance(query, str) or not query.strip() or len(query) > 500:
         return {'error': 'query must be a nonempty string of at most 500 characters', 'status': 'invalid_query'}
     if type(max_results) is not int or not 1 <= max_results <= 10:
@@ -15,7 +15,10 @@ async def search(context, query, max_results=5):
         async with asyncio.timeout(25):
             # A temporary tab preserves the agent's current page and navigation.
             page = await context.new_page()
-            response = await page.goto('https://html.duckduckgo.com/html/?' + urlencode({'q': query}),
+            params = {'q': query}
+            if time_range in ('day', 'week', 'month', 'year'):
+                params['df'] = time_range[0]
+            response = await page.goto('https://html.duckduckgo.com/html/?' + urlencode(params),
                                        wait_until='domcontentloaded', timeout=20000)
             status = response.status if response else None
             data = await page.evaluate('''() => {

@@ -1,0 +1,16 @@
+# Local SearXNG for Fantasma's web_search. Listens on localhost only.
+#   docker compose -f docker/searxng/docker-compose.yml up -d
+#   echo SEARXNG_URL=http://localhost:8888 >> .env
+services:
+  searxng:
+    image: docker.io/searxng/searxng:latest
+    container_name: fantasma-searxng
+    ports:
+      - "127.0.0.1:8888:8080"
+    volumes:
+      - ./settings.yml:/etc/searxng/settings.yml:ro
+    environment:
+      - SEARXNG_BASE_URL=http://localhost:8888/
+      # Overrides secret_key in settings.yml; set your own in the shell or a .env next to this file.
+      - SEARXNG_SECRET=${SEARXNG_SECRET:-change-this-local-secret}
+    restart: unless-stopped

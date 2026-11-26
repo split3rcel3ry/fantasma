@@ -24,7 +24,7 @@ change how the investigation works.
 Profiles select methodology, model providers, coordination, and incentives.
 [Python extensions](docs/reference/extensions.md) add custom behavior;
 [MCP servers](docs/mcp.md) connect additional tools. Docker-packaged security tools,
-browser interaction, and browser-backed search are available. You can use local
+browser interaction, and web search with advisory lookups are available. You can use local
 models or hosted providers; a proprietary model service is not required.
 
 Interactive sessions support persistent [investigation goals](docs/interactive.md#persistent-investigation-goals).
@@ -137,8 +137,8 @@ restore conversation and evidence, not running tools or browser sessions.
 See the [interactive guide](docs/interactive.md) for controls, persistence limits,
 and provider setup.
 
-Public web search uses headless Chromium, with no search API key. See
-[browser search setup and limits](docs/interactive.md#browser-based-web-search).
+Web search uses SearXNG (self-hosted, free), Brave or Tavily, with CVE and
+package-advisory lookups from NVD and GitHub. See [web search](docs/search.md).
 
 ## What is configurable?
 

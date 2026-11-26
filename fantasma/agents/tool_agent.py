@@ -1597,7 +1597,7 @@ class ToolAgent(BaseAgent):
         # HTTP fetchers: cache GETs only (a POST may intentionally repeat).
         if tool_name in {"http_fetch", "http_get", "fetch_url"}:
             return str((tool_input or {}).get("method", "GET")).upper() == "GET"
-        if tool_name in {"web_search", "regex_scan_url", "get_similar_targets",
+        if tool_name in {"web_search", "security_advisories", "regex_scan_url", "get_similar_targets",
                          "get_effective_techniques", "get_past_findings",
                          "query_knowledge_graph"}:
             return True
