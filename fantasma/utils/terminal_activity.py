@@ -6,13 +6,17 @@ import re
 import hashlib
 from urllib.parse import urlsplit
 
-VERBS = (
-    "Consulting the packet spirits", "Untangling the spaghetti",
-    "Negotiating with the bits", "Summoning a hypothesis",
-    "Connecting the suspicious dots", "Polishing the tinfoil hat",
-    "Following the white rabbit", "Asking the rubber duck",
-)
 FRAMES = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
+
+
+def duration(seconds):
+    """Compact human duration: 7s, 1m05s, 1h02m."""
+    seconds = int(max(0, seconds))
+    if seconds < 60:
+        return f'{seconds}s'
+    if seconds < 3600:
+        return f'{seconds // 60}m{seconds % 60:02d}s'
+    return f'{seconds // 3600}h{seconds % 3600 // 60:02d}m'
 
 
 def clean_label(value):
@@ -50,32 +54,67 @@ class TerminalActivity:
         self.follow_tail = True
         self.inspect_max_offset = 0
         self.phase = "Idle"
+        self.phase_started = None
+        self.model = None
+        self.model_calls = 0
+        self.run_tools = 0
+        self.run_failures = 0
+        self.last_summary = None
+
+    def set_phase(self, phase):
+        self.phase = phase
+        self.phase_started = time.monotonic()
 
     def begin(self):
         self.started = time.monotonic()
         self.tools.clear()
-        self.phase = "Preparing agent"
+        self.model_calls = self.run_tools = self.run_failures = 0
+        self.set_phase("Preparing agent")
 
     def finish(self):
+        if self.started is not None:
+            self.last_summary = self.summary()
         self.started = None
         self.tools.clear()
         self.phase = "Idle"
+        self.phase_started = None
         for call in self.calls:
             if call["status"] == "running":
                 call["status"] = "interrupted"
                 call["duration"] = time.monotonic() - call["started"]
 
+    def summary(self):
+        """One line describing the run that just ended."""
+        if self.started is None:
+            return None
+        parts = [duration(time.monotonic() - self.started)]
+        if self.model_calls:
+            parts.append(f'{self.model_calls} model call{"s" * (self.model_calls != 1)}')
+        if self.run_tools:
+            tools = f'{self.run_tools} tool{"s" * (self.run_tools != 1)}'
+            if self.run_failures:
+                tools += f' ({self.run_failures} failed)'
+            parts.append(tools)
+        return ' · '.join(parts)
+
     def status_line(self):
         if self.started is None:
-            return ' 👻 Ready  ·  Ctrl+O tools  ·  Ctrl+G context'
-        elapsed = max(0, time.monotonic() - self.started)
+            return ' 👻 Ready'
+        now = time.monotonic()
+        elapsed = max(0, now - self.started)
         frame = FRAMES[int(elapsed * 10) % len(FRAMES)]
+        in_phase = now - (self.phase_started or self.started)
         if self.tools:
-            names = ', '.join(self.tools)
-            action = f'Running {names}'
+            names = ', '.join(f'{name} ×{count}' if count > 1 else name for name, count in self.tools.items())
+            action = f'Running {names} · {duration(in_phase)}'
+        elif self.phase.startswith('Waiting for model'):
+            action = f'Thinking ({self.model})' if self.model else 'Thinking'
+            action += f' · {duration(in_phase)}'
         else:
-            action = VERBS[int(elapsed // 4) % len(VERBS)] + '…'
-        return f' {frame} 👻 {action} · {elapsed:.0f}s · Ctrl+O inspect · /stop'
+            action = self.phase + '…'
+        step = f' · step {self.model_calls}' if self.model_calls else ''
+        tools = f' · {self.run_tools} tool{"s" * (self.run_tools != 1)}' if self.run_tools else ''
+        return f' {frame} {action}{step}{tools} · total {duration(elapsed)} · Ctrl+C stop'
 
     def toolbar(self):
         status = self.status_line()
@@ -119,7 +158,9 @@ class TerminalActivity:
     def tool_started(self, agent, name, params):
         name = clean_label(name)
         self.tools[name] += 1
-        self.phase = "Executing tools"
+        self.run_tools += 1
+        if self.phase != "Executing tools":
+            self.set_phase("Executing tools")
         self.calls.append({"id": self.next_id, "name": name, "status": "running",
                            "signature": self.signature(name, params),
                            "input": self.preview(params), "output": "(pending)",
@@ -136,6 +177,7 @@ class TerminalActivity:
         name = clean_label(call.tool_name)
         failed = bool(call.error) or (isinstance(call.output, dict) and bool(call.output.get('error')))
         icon, result = ('✗', 'failed') if failed else ('✓', 'done')
+        self.run_failures += failed
         signature = self.signature(name, call.input)
         entry = next((c for c in self.calls if c["status"] == "running" and c["signature"] == signature), None)
         if entry is None:
@@ -144,11 +186,11 @@ class TerminalActivity:
         entry.update(status=result, duration=call.duration_ms / 1000,
                      output=self.preview(call.error if call.error else call.output))
         self.tools = Counter(c["name"] for c in self.calls if c["status"] == "running")
-        self.write(f'  {icon} #{entry["id"]} {name} · {result} · {call.duration_ms / 1000:.1f}s')
+        self.write(f'  {icon} #{entry["id"]} {name}{" · failed" if failed else ""} · {call.duration_ms / 1000:.1f}s')
         if self.expanded and not self.live_inspector:
             self.write(self.format_call(entry))
         if not self.tools:
-            self.phase = "Processing tool results"
+            self.set_phase("Processing tool results")
         completed = [c for c in self.calls if c["status"] != "running"][-100:]
         self.calls = sorted(completed + [c for c in self.calls if c["status"] == "running"], key=lambda c: c["id"])
 
@@ -221,7 +263,9 @@ class TerminalActivity:
         return parts
 
     def llm_started(self, agent, model, messages, tools):
-        self.phase = f'Waiting for model {clean_label(model)} ({messages} messages, {tools} tools available)'
+        self.model = clean_label(model)
+        self.model_calls += 1
+        self.set_phase(f'Waiting for model {self.model} ({messages} messages, {tools} tools available)')
 
     def llm_finished(self, *args):
-        self.phase = "Processing model response"
+        self.set_phase("Processing model response")

@@ -63,3 +63,24 @@ class PromptTests(unittest.IsolatedAsyncioTestCase):
                 keyboard.send_text('draft\n')
                 self.assertEqual(await asyncio.wait_for(read, 2), 'keep my draft')
                 await lines.aclose()
+
+
+class StatusTests(unittest.TestCase):
+    def test_status_reports_model_phase_step_and_summary(self):
+        from fantasma.utils.terminal_activity import duration
+        self.assertEqual([duration(7), duration(65), duration(3720)], ['7s', '1m05s', '1h02m'])
+        activity = TerminalActivity(lambda text: None)
+        with patch('fantasma.utils.terminal_activity.time.monotonic', return_value=100):
+            activity.begin()
+            activity.llm_started('p', 'qwen3.6', 4, 12)
+        with patch('fantasma.utils.terminal_activity.time.monotonic', return_value=165):
+            line = activity.status_line()
+        self.assertIn('Thinking (qwen3.6) · 1m05s', line)
+        self.assertIn('step 1', line)
+        activity.tool_started('p', 'http_fetch', {})
+        activity.tool_finished(SimpleNamespace(tool_name='http_fetch', input={}, duration_ms=10,
+                                               error='boom', output={}))
+        self.assertIn('1 tool (1 failed)', activity.summary())
+        activity.finish()
+        self.assertIn('1 model call', activity.last_summary)
+        self.assertEqual(activity.status_line(), ' 👻 Ready')

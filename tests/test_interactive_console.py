@@ -53,6 +53,7 @@ class ThinkingTests(unittest.IsolatedAsyncioTestCase):
             return SimpleNamespace(success=True, reflection='Hello!', data={})
         session.agent = SimpleNamespace(execute=execute)
         session.ensure_agent = AsyncMock()
+        session.scope = ['example.test']
         await session.handle('hi')
         self.assertEqual(len(output), 1)
         self.assertIn('Thinking', output[0])
@@ -70,3 +71,45 @@ class ThinkingTests(unittest.IsolatedAsyncioTestCase):
         profile.interaction.diagnostics = True
         session = InteractiveSession(profile, profile.llm, SimpleNamespace(budget=1), [])
         self.assertTrue(session.diagnostics)
+
+
+class UxNoticeTests(unittest.IsolatedAsyncioTestCase):
+    def session(self, output):
+        profile = load_profile('interactive')
+        session = InteractiveSession(profile, profile.llm, SimpleNamespace(budget=1), [], output.append)
+        async def execute(assignment):
+            return SimpleNamespace(success=True, reflection='Hello!', data={})
+        session.agent = SimpleNamespace(execute=execute)
+        session.ensure_agent = AsyncMock()
+        return session
+
+    async def test_request_without_scope_warns_before_work(self):
+        from fantasma.utils.terminal_markdown import Notice
+        output = []
+        session = self.session(output)
+        await session.handle('hi')
+        await session.task
+        warning = next(o for o in output if 'No scope set' in o)
+        self.assertIsInstance(warning, Notice)
+        self.assertEqual(warning.level, 'warning')
+        self.assertLess(output.index(warning), output.index('Hello!'))
+
+    async def test_stop_while_idle_and_unknown_command_are_helpful(self):
+        output = []
+        session = self.session(output)
+        session.agent = None
+        await session.handle('/stop')
+        self.assertIn('Nothing is running', output[-1])
+        await session.handle('/scoep example.test')
+        self.assertIn('Did you mean /scope?', output[-1])
+        self.assertEqual(output[-1].level, 'error')
+
+    async def test_live_run_reports_summary(self):
+        output = []
+        session = self.session(output)
+        session.live_terminal = True
+        session.scope = ['example.test']
+        await session.handle('hi')
+        await session.task
+        self.assertTrue(output[-1].startswith('Done · '))
+        self.assertFalse(session.busy)

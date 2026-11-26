@@ -8,7 +8,7 @@ import re
 import sys
 
 from prompt_toolkit import Application
-from prompt_toolkit.completion import WordCompleter
+from prompt_toolkit.completion import Completer, Completion
 from prompt_toolkit.document import Document
 from prompt_toolkit.filters import Condition
 from prompt_toolkit.formatted_text import ANSI, to_formatted_text
@@ -22,8 +22,12 @@ from prompt_toolkit.styles import Style
 from prompt_toolkit.widgets import TextArea, Frame
 from rich.console import Console
 from rich.markdown import Markdown
+from rich.text import Text
 
-from fantasma.utils.terminal_markdown import MarkdownMessage
+from fantasma.utils.terminal_markdown import MarkdownMessage, NOTICE_STYLES, Notice, TerminalBanner
+
+# Transcript styles use named ANSI colors only, so the terminal theme picks the shade.
+KIND_STYLES = {'user': 'bold cyan', 'tool': 'dim', 'tool_ok': 'dim', 'tool_fail': 'red', **NOTICE_STYLES}
 
 
 class RenderedLexer(Lexer):
@@ -33,6 +37,43 @@ class RenderedLexer(Lexer):
     def lex_document(self, document):
         lines = self.lines
         return lambda number: lines[number] if number < len(lines) else []
+
+
+class CommandCompleter(Completer):
+    """Slash commands with descriptions, then their subcommands or views."""
+
+    def __init__(self):
+        from fantasma.agents.interactive import COMMANDS, CONTEXT_VIEWS
+        self.commands = COMMANDS
+        self.arguments = {'/context': CONTEXT_VIEWS, '/peek': ('on', 'off')}
+
+    def get_completions(self, document, complete_event):
+        text = document.text_before_cursor
+        if not text.startswith('/') or '\n' in text:
+            return
+        if ' ' not in text:
+            seen = set()
+            for name, args, about in self.commands:
+                head = name.split()[0]
+                if head.startswith(text) and head not in seen:
+                    seen.add(head)
+                    sub = [c for c in self.commands if c[0].startswith(head + ' ')]
+                    takes = bool(args and not args.startswith('[')) or bool(sub)
+                    meta = about if not sub else about + ' · ' + '|'.join(c[0].split()[1] for c in sub)
+                    yield Completion(head + (' ' if takes else ''), start_position=-len(text),
+                                     display=head + (' ' + args if args else ''), display_meta=meta)
+            return
+        head, _, partial = text.partition(' ')
+        if ' ' in partial:
+            return
+        for name, args, about in self.commands:
+            word = name.split(' ', 1)[1] if name.startswith(head + ' ') else None
+            if word and word.startswith(partial):
+                yield Completion(word + (' ' if args else ''), start_position=-len(partial),
+                                 display=word + (' ' + args if args else ''), display_meta=about)
+        for word in self.arguments.get(head, ()):
+            if word.startswith(partial):
+                yield Completion(word, start_position=-len(partial))
 
 
 class TerminalConsole:
@@ -54,8 +95,8 @@ class TerminalConsole:
                                    lexer=self.lexer, focusable=True)
         self.details = TextArea(read_only=True, scrollbar=True, wrap_lines=True, focusable=True)
         self.composer = TextArea(height=self.composer_height, multiline=True, wrap_lines=True,
-            prompt='you › ', completer=WordCompleter(self.COMMANDS, sentence=True),
-            complete_while_typing=False)
+            prompt=[('class:prompt', 'you › ')], completer=CommandCompleter(),
+            complete_while_typing=Condition(lambda: self.composer.text.startswith('/')))
         self.detail_key = None
         keys = KeyBindings()
         composing = Condition(lambda: self.app.layout.has_focus(self.composer))
@@ -63,9 +104,25 @@ class TerminalConsole:
 
         @keys.add('enter', filter=composing)
         def send(event):
-            if event.current_buffer.complete_state:
-                event.current_buffer.complete_state = None
+            buffer = event.current_buffer
+            state = buffer.complete_state
+            if state and state.current_completion:
+                # Accept the highlighted command; send it unless it still needs arguments.
+                buffer.apply_completion(state.current_completion)
+                if buffer.text.endswith(' '):
+                    return
+            elif state:
+                buffer.complete_state = None
             self.submit()
+
+        @keys.add('up', filter=composing)
+        def history_back(event):
+            # Recall sent messages from the first line; otherwise move within the draft.
+            event.current_buffer.auto_up()
+
+        @keys.add('down', filter=composing)
+        def history_forward(event):
+            event.current_buffer.auto_down()
 
         @keys.add('escape', 'enter', filter=composing)
         @keys.add('c-j', filter=composing)
@@ -172,6 +229,10 @@ class TerminalConsole:
             line(self.status, 'class:status'),
             line(self.shortcuts, 'class:hint'),
         ])
+        from prompt_toolkit.layout.menus import CompletionsMenu
+        from prompt_toolkit.layout import FloatContainer, Float
+        root = FloatContainer(root, floats=[Float(xcursor=True, ycursor=True,
+                                                  content=CompletionsMenu(max_height=10, scroll_offset=1))])
         self.app = Application(layout=Layout(root, focused_element=self.composer),
             # Leave mouse selection to the terminal so Cmd+C/native copy works.
             key_bindings=keys, full_screen=True, mouse_support=False,
@@ -180,7 +241,10 @@ class TerminalConsole:
             style=Style.from_dict({
                 '': 'fg:default bg:default',
                 'header': 'reverse bold',
-                'status': 'bold', 'hint': '', 'frame.border': '',
+                'header.warn': 'reverse bold ansiyellow',
+                'status': 'bold', 'status.busy': 'bold ansicyan', 'status.warn': 'bold ansiyellow',
+                'prompt': 'bold ansicyan',
+                'hint': '', 'frame.border': '',
                 'frame.label': 'bold', 'text-area': '',
                 'selected-text': 'reverse',
                 'completion-menu': 'fg:default bg:default',
@@ -214,19 +278,41 @@ class TerminalConsole:
         return max(10, (size.columns // 2 if self.session.activity.expanded and size.columns >= 100 else size.columns) - 5)
 
     def shortcuts(self):
+        wide = self.app.output.get_size().columns >= 100
+        inspecting = self.session.activity.expanded
         if self.is_macos:
-            return ('Tab focus · Ctrl+O tools · Ctrl+G context · ←/→ select · Ctrl+U/D scroll · Ctrl+L latest · Esc close'
-                    if self.app.output.get_size().columns >= 100 else 'Tab focus · Ctrl+O/G inspect · Ctrl+L latest · /help')
-        return ('Tab focus · F2 tools · F3 context · F5/F6 select · PgUp/Dn scroll · Ctrl+End latest · Esc close'
-                if self.app.output.get_size().columns >= 100 else 'Tab focus · F2/F3 inspect · Esc close · /help')
+            if inspecting:
+                return '←/→ select · Ctrl+U/D scroll · Ctrl+O tools · Ctrl+G context · Tab focus · Esc close'
+            return ('/ commands · ↑ history · Ctrl+O tools · Ctrl+G context · Ctrl+U/D scroll · Ctrl+L latest · /help'
+                    if wide else '/ commands · Ctrl+O/G inspect · Ctrl+L latest · /help')
+        if inspecting:
+            return 'F5/F6 select · PgUp/Dn scroll · F2 tools · F3 context · Tab focus · Esc close'
+        return ('/ commands · ↑ history · F2 tools · F3 context · PgUp/Dn scroll · Ctrl+End latest · /help'
+                if wide else '/ commands · F2/F3 inspect · /help')
 
     def header(self):
         s = self.session
-        scope = ', '.join(s.scope) or 'no scope'
-        return f' 👻 FANTASMA  ·  {s.profile.name}  ·  ${s.cost.get_total():.3f}/${s.budget:.2f}  ·  {scope}'
+        provider, model = s.model_label()
+        cost = 'local' if provider == 'ollama' else f'${s.cost.get_total():.3f}/${s.budget:.2f}'
+        findings = s.memory.findings_count
+        parts = [' 👻 FANTASMA', s.profile.name, model, cost]
+        if findings:
+            parts.append(f'{findings} finding{"s" * (findings != 1)}')
+        text = '  ·  '.join(parts) + '  ·  '
+        if s.scope:
+            return [('class:header', text + 'scope: ' + ', '.join(s.scope))]
+        return [('class:header', text), ('class:header.warn', '⚠ no scope — /scope HOST')]
 
     def status(self):
-        return self.session.activity.status_line() + ('  ·  scroll paused' if not self.follow else '')
+        s = self.session
+        pending = s.scope_request
+        if pending is not None:
+            return [('class:status.warn', ' ⚠ Waiting for you: scope request for '
+                     + ', '.join(pending['hosts']) + ' — /scope approve or /scope deny')]
+        line = s.activity.status_line()
+        if not self.follow:
+            line += '  ·  ↑ scrolled — Ctrl+L for latest'
+        return [('class:status.busy' if s.activity.started is not None else 'class:status', line)]
 
     def composer_title(self):
         busy = self.session.task and not self.session.task.done()
@@ -254,10 +340,28 @@ class TerminalConsole:
         self.detail_key = None
         self.app.invalidate()
 
+    @staticmethod
+    def kind(value, text):
+        if isinstance(value, MarkdownMessage):
+            return 'markdown'
+        if isinstance(value, TerminalBanner):
+            return 'banner'
+        if isinstance(value, Notice):
+            return value.level
+        if text.startswith('you › '):
+            return 'user'
+        if text.startswith('  ✓ '):
+            return 'tool_ok'
+        if text.startswith('  ✗ '):
+            return 'tool_fail'
+        if text.startswith('  ↳ '):
+            return 'tool'
+        return 'info'
+
     def write(self, value):
         text = re.sub(r'\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07]*(?:\x07|\x1b\\))', '', str(value))
         text = ''.join(c for c in text if c.isprintable() or c in '\n\t')
-        self.entries.append((text, isinstance(value, MarkdownMessage)))
+        self.entries.append((text, self.kind(value, text)))
         del self.entries[:-500]
         self.revision += 1
         self.app.invalidate()
@@ -272,8 +376,9 @@ class TerminalConsole:
             return
         command = '/interrupt ' + text if interrupt else text
         self.session.write('you › ' + command)
-        self.composer.buffer.append_to_history()
-        self.composer.text = ''
+        # reset() also reloads history so Up recalls this message immediately.
+        self.composer.buffer.reset(append_to_history=True)
+        self.composer.buffer.load_history_if_not_yet_loaded()
         self.enqueue(command)
 
     def refresh(self, app):
@@ -281,10 +386,27 @@ class TerminalConsole:
         key = (self.revision, width)
         if key != self.rendered_key:
             stream = io.StringIO()
-            console = Console(file=stream, width=width, force_terminal=True, no_color=True, color_system='standard')
-            for text, markdown in self.entries:
-                console.print(Markdown(text) if markdown else text, markup=False, highlight=False)
-                console.print()
+            # Markdown stays colorless (code themes would hard-code shades); everything
+            # else may use the terminal's own named colors.
+            plain_console = Console(file=stream, width=width, force_terminal=True, no_color=True, color_system='standard')
+            console = Console(file=stream, width=width, force_terminal=True, color_system='standard')
+            previous = None
+            for text, kind in self.entries:
+                tool_run = kind.startswith('tool') and previous is not None and previous.startswith('tool')
+                if previous is not None and not tool_run:
+                    console.print()
+                if kind == 'markdown':
+                    plain_console.print(Markdown(text))
+                elif kind == 'banner':
+                    # Plain lines: boxed panels misalign where emoji widths differ by terminal.
+                    console.print(Text('Fantasma · security research workspace', style='bold'))
+                    for row in text.split('\n'):
+                        style = ('yellow' if 'not set' in row else 'dim' if row.startswith('Type ')
+                                 else '')
+                        console.print(Text(row, style=style))
+                else:
+                    console.print(Text(text, style=KIND_STYLES.get(kind, '')))
+                previous = kind
             fragments = to_formatted_text(ANSI(stream.getvalue()))
             # Rich pads styled blocks. Strip that padding from both the text and
             # lexer so it cannot create invisible soft-wrapped rows.

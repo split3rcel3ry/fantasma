@@ -11,6 +11,32 @@ class TerminalBanner(str):
     """Compact startup card, plain text outside a terminal."""
 
 
+class Notice(str):
+    """A session notice with a semantic level: info, success, warning or error.
+
+    Plain-text consumers see an ordinary string; the full-screen console uses
+    the level to pick a terminal-palette color.
+    """
+    level = 'info'
+
+    def __new__(cls, text, level='info'):
+        value = super().__new__(cls, text)
+        value.level = level
+        return value
+
+
+def warning(text):
+    return Notice(text, 'warning')
+
+
+def error(text):
+    return Notice(text, 'error')
+
+
+def success(text):
+    return Notice(text, 'success')
+
+
 def terminal_write(text):
     # Strip terminal control sequences from content before rendering it.
     clean = re.sub(r'\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07]*(?:\x07|\x1b\\))', '', str(text))
@@ -25,5 +51,13 @@ def terminal_write(text):
         from rich.console import Console
         from rich.markdown import Markdown
         Console(file=sys.stdout).print(Markdown(clean))
+    elif isinstance(text, Notice) and text.level != 'info' and sys.stdout.isatty():
+        from rich.console import Console
+        from rich.text import Text
+        Console(file=sys.stdout).print(Text(clean, style=NOTICE_STYLES[text.level]))
     else:
         print(clean)
+
+
+# Named ANSI colors only, so the user's terminal theme decides the actual shade.
+NOTICE_STYLES = {'info': '', 'muted': 'dim', 'success': 'green', 'warning': 'yellow', 'error': 'bold red'}

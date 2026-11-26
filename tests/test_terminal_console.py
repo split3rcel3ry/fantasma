@@ -190,3 +190,68 @@ class ConsoleTests(unittest.IsolatedAsyncioTestCase):
                 for style, _ in line:
                     self.assertNotIn('fg:', style)
                     self.assertNotIn('bg:', style)
+
+
+class ConsoleUxTests(ConsoleTests):
+    async def test_command_completion_offers_descriptions_and_subcommands(self):
+        from prompt_toolkit.completion import CompleteEvent
+        from prompt_toolkit.document import Document
+        from fantasma.utils.terminal_console import CommandCompleter
+        completer = CommandCompleter()
+        def complete(text):
+            return list(completer.get_completions(Document(text), CompleteEvent()))
+        heads = {c.text: c for c in complete('/sc')}
+        self.assertIn('/scope ', heads)
+        self.assertIn('approve', heads['/scope '].display_meta_text)
+        self.assertEqual([c.text for c in complete('/scope a')], ['approve'])
+        self.assertIn('reasoning', [c.text for c in complete('/context r')])
+        self.assertEqual(complete('hello'), [])
+        self.assertEqual([c.text for c in complete('/st')], ['/status', '/steer ', '/stop'])
+
+    async def test_up_arrow_recalls_sent_messages(self):
+        with create_pipe_input() as keyboard:
+            console = self.console(keyboard)
+            app = asyncio.create_task(console.app.run_async())
+            try:
+                await self.until(lambda: console.app.is_running)
+                keyboard.send_text('first question\r')
+                self.assertEqual(await asyncio.wait_for(console.queue.get(), 2), 'first question')
+                keyboard.send_text('\x1b[A')
+                await self.until(lambda: console.composer.text == 'first question')
+            finally:
+                console.app.exit()
+                await app
+
+    async def test_header_and_status_flag_missing_scope_and_pending_request(self):
+        with create_pipe_input() as keyboard:
+            console = self.console(keyboard)
+            header = ''.join(text for _, text in console.header())
+            self.assertIn('no scope', header)
+            console.session.scope = ['example.test']
+            self.assertIn('scope: example.test', ''.join(text for _, text in console.header()))
+            console.session.scope_request = {'hosts': ['api.example.test']}
+            style, text = console.status()[0]
+            self.assertEqual(style, 'class:status.warn')
+            self.assertIn('/scope approve', text)
+
+    async def test_transcript_colors_use_terminal_palette_names(self):
+        from fantasma.utils.terminal_markdown import error, warning
+        with create_pipe_input() as keyboard:
+            console = self.console(keyboard)
+            console.write('you › hello')
+            console.write('  ↳ #1 http_fetch · example.test')
+            console.write('  ✗ #1 http_fetch · failed · 0.1s')
+            console.write(warning('careful'))
+            console.write(error('broken'))
+            console.refresh(console.app)
+            styles = {''.join(t for _, t in line).strip(): next((st for st, t in line if t), '')
+                      for line in console.lexer.lines}
+            self.assertIn('ansicyan', styles['you › hello'])
+            self.assertIn('ansired', styles['✗ #1 http_fetch · failed · 0.1s'])
+            self.assertIn('ansiyellow', styles['careful'])
+            # Consecutive tool lines are not separated by blank lines.
+            plain = console.transcript.text
+            self.assertIn('example.test\n  ✗ #1', plain)
+            for line in console.lexer.lines:
+                for style, _ in line:
+                    self.assertNotIn('#', style)

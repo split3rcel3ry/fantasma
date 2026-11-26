@@ -10,7 +10,8 @@ import sys
 from fantasma.agents.messaging import MessageBus, TaskAssignment
 from fantasma.agents.pentester import PenTesterAgent
 from fantasma.agents.llm_config import create_llm_for_agent
-from fantasma.utils.terminal_markdown import MarkdownMessage, TerminalBanner, terminal_write
+from fantasma.utils.terminal_markdown import (MarkdownMessage, Notice, TerminalBanner, error,
+                                              success, terminal_write, warning)
 from fantasma.config import get_settings
 from fantasma.cost.tracker import CostTracker
 from fantasma.memory.shared import SharedMemory
@@ -104,28 +105,57 @@ class InteractivePentester(PenTesterAgent):
         return result
 
 
-HELP = """Enter a question or investigation request. No work starts until you send one.
-/session           Show session ID and resume command
-/save              Save the current session
-/continue          Continue the last interrupted request or unfinished goal
-/goal              Inspect the persistent investigation goal
-/goal set TEXT     Set/replace a goal and start pursuing it
-/goal pause|resume|clear Control the current goal
-/scope HOST[,HOST]  Set authorized hosts (only while idle)
-/scope approve|deny Respond to a pending agent scope request
-/status            Show scope, spend and finding count
-/context [VIEW]    Inspect model input, prompt, tools, and shared memory (Ctrl+G)
-/peek [ID|on|off]  Inspect tool inputs/results; Ctrl+O toggles live details
-/steer TEXT        Queue guidance for the next model step
-/interrupt TEXT    Cancel current work, then start the replacement request
-/stop              Cancel current work and remain in the session
-/quit              Cancel current work and close the session
-/help              Show this help
-Full-screen controls: Tab focus; Ctrl+O/G inspect; arrows select in inspector;
-Ctrl+U/D scroll reading panes; Ctrl+L latest; Ctrl+J newline; Ctrl+X replace.
-Ctrl means Control (⌃ on Mac), not Command. Escape closes inspection.
-While work runs, new text redirects it before a subsequent model call.
-"""
+# (command, arguments, description) — also drives the console's completion menu.
+COMMANDS = (
+    ('/scope', 'HOST[,HOST]', 'Set authorized hosts (only while idle)'),
+    ('/scope approve', '', 'Approve the agent\'s pending scope request'),
+    ('/scope deny', '', 'Deny the agent\'s pending scope request'),
+    ('/status', '', 'Show scope, spend and finding count'),
+    ('/goal', '', 'Inspect the persistent investigation goal'),
+    ('/goal set', 'TEXT', 'Set/replace a goal and start pursuing it'),
+    ('/goal pause', '', 'Pause the current goal'),
+    ('/goal resume', '', 'Resume the current goal'),
+    ('/goal clear', '', 'Clear the current goal'),
+    ('/continue', '', 'Continue the last interrupted request or unfinished goal'),
+    ('/steer', 'TEXT', 'Queue guidance for the next model step'),
+    ('/interrupt', 'TEXT', 'Cancel current work, then start a replacement request'),
+    ('/stop', '', 'Cancel current work and stay in the session'),
+    ('/context', '[VIEW]', 'Inspect model input, prompt, tools, memory (Ctrl+G)'),
+    ('/peek', '[ID|on|off]', 'Inspect tool inputs/results (Ctrl+O)'),
+    ('/session', '', 'Show session ID and resume command'),
+    ('/save', '', 'Save the current session'),
+    ('/help', '', 'Show this help'),
+    ('/quit', '', 'Cancel current work and close the session'),
+)
+CONTEXT_VIEWS = ('overview', 'messages', 'tools', 'prompt', 'memory', 'plan', 'reasoning', 'goal', 'off')
+
+
+def _help_text():
+    rows = '\n'.join(f'| `{name}{" " + args if args else ""}` | {about} |' for name, args, about in COMMANDS)
+    return f"""Type a question or investigation request — no work starts until you send one.
+While work runs, new text steers it before the next model step.
+
+| Command | What it does |
+|---|---|
+{rows}
+
+| Key | Action |
+|---|---|
+| `Enter` / `Ctrl+J` | Send / new line |
+| `↑` / `↓` | Previous / next message you sent |
+| `Tab` | Complete a `/command`, otherwise move focus |
+| `Ctrl+O` / `Ctrl+G` | Tool details / model context inspector |
+| `←` / `→` | Select item in the inspector |
+| `Ctrl+U` / `Ctrl+D` | Scroll up / down |
+| `Ctrl+L` | Jump to latest |
+| `Ctrl+X` | Replace current work with your draft |
+| `Ctrl+C` | Stop current work (keeps your draft) |
+| `Esc` | Close the inspector |
+
+Ctrl means Control (⌃ on Mac), not Command."""
+
+
+HELP = _help_text()
 
 
 async def terminal_lines(session=None):
@@ -300,6 +330,11 @@ class InteractiveSession:
                             for c in self.activity.calls[-20:])
         return observations[-20:]
 
+    def model_label(self):
+        cfg = self.llm_config.get_config('scanner')
+        model = cfg.model or getattr(get_settings(), cfg.provider + "_model", None) or "provider default"
+        return cfg.provider, model
+
     def model_finished(self, *args):
         self.activity.llm_finished(*args)
         self.save()
@@ -418,9 +453,9 @@ class InteractiveSession:
         pending = {'hosts': additions, 'future': future}
         self.scope_request = pending
         from fantasma.utils.terminal_activity import TerminalActivity
-        self.write('Scope authorization requested: ' + ', '.join(additions)
+        self.write(warning('⚠ Scope authorization requested: ' + ', '.join(additions)
                    + '\nReason: ' + TerminalActivity.preview(reason)
-                   + '\n/scope approve to add these hosts, /scope deny to decline, or /stop to cancel.')
+                   + '\n/scope approve to add these hosts, /scope deny to decline, or /stop to cancel.'))
         try:
             return await future
         finally:
@@ -446,13 +481,15 @@ class InteractiveSession:
                 self.pending_request = ""
                 self.session_status = "idle"
                 self.write(MarkdownMessage(result.reflection or json.dumps(result.data, default=str)))
+                self.write_summary('Done')
             else:
-                self.write(f'Work stopped: {result.error}')
+                self.write(error(f'Work stopped: {result.error}'))
+                self.write_summary('Stopped after')
         except asyncio.CancelledError:
             raise
         except Exception as exc:
             self.goal.pause('Session error; review before resuming.')
-            self.write(f'Session error: {exc}')
+            self.write(error(f'Session error: {exc}'))
         finally:
             if self.pending_request:
                 self.session_status = 'interrupted'
@@ -460,9 +497,18 @@ class InteractiveSession:
             self.pending_steering.clear()
             self.activity.finish()
             if self.goal.data and self.goal.data['status'] in ('paused', 'blocked'):
-                self.write(f"Goal {self.goal.data['status']}: {self.goal.data['progress']} (/goal to inspect; /goal resume to continue)")
+                self.write(warning(f"Goal {self.goal.data['status']}: {self.goal.data['progress']} (/goal to inspect; /goal resume to continue)"))
         if not self.live_terminal and sys.stdin.isatty() and sys.stdout.isatty():
             print('you> ', end='', flush=True)
+
+    def write_summary(self, label):
+        summary = self.activity.summary()
+        if summary and self.live_terminal:
+            self.write(Notice(f'{label} · {summary}', 'muted'))
+
+    @property
+    def busy(self):
+        return bool(self.task and not self.task.done())
 
     async def stop(self):
         self.goal.pause("Stopped by the user; waiting for resume.")
@@ -486,6 +532,9 @@ class InteractiveSession:
         self.session_status = "running"
         self.save()
         self.activity.begin()
+        if not self.scope:
+            self.write(warning('No scope set — the agent can only use web search; every target tool is blocked.\n'
+                               'Add targets with /scope HOST (for example /scope example.com).'))
         if not self.live_terminal:
             self.write('Thinking… 👻 Consulting the packet spirits. (/stop to cancel)')
         self.task = asyncio.create_task(self.ask(text))
@@ -497,7 +546,7 @@ class InteractiveSession:
             self.agent.inject_directive(text)
         else:
             self.pending_steering.append(text)
-        self.write('Steering queued for the next model step; the current tool continues.')
+        self.write(Notice('Steering queued for the next model step; the current tool continues.', 'muted'))
 
     async def handle(self, line):
         async with self._input_lock:
@@ -511,8 +560,13 @@ class InteractiveSession:
             await self.stop()
             return False
         if text == '/stop':
-            await self.stop()
-            self.write('Stopped. Ready for your next request.')
+            busy = self.busy
+            await self.stop()  # Always pauses an active goal, even when idle.
+            if not busy:
+                self.write(Notice('Nothing is running. Ctrl+D or /quit closes the session.', 'muted'))
+                return True
+            ran = f' after {self.activity.last_summary}' if self.activity.last_summary else ''
+            self.write(warning(f'Stopped{ran}. Ready for your next request.'))
         elif text == '/interrupt' or text.startswith('/interrupt '):
             replacement = text[len('/interrupt'):].strip()
             if not replacement:
@@ -577,7 +631,7 @@ class InteractiveSession:
             else:
                 self.write('No interrupted request or unfinished goal. Send a new instruction.')
         elif text == '/help':
-            self.write(HELP)
+            self.write(MarkdownMessage(HELP) if self.live_terminal else HELP)
         elif text == '/context' or text.startswith('/context '):
             view = text[len('/context'):].strip() or 'overview'
             if view == 'off':
@@ -612,7 +666,7 @@ class InteractiveSession:
                 pending['future'].set_result({'status': 'approved' if approved else 'denied',
                                              'requested_hosts': pending['hosts'], 'scope': list(self.scope)})
                 self.scope_request = None
-                self.write(f'Scope request {"approved" if approved else "denied"}. Scope: {self.scope}')
+                self.write((success if approved else warning)(f'Scope request {"approved" if approved else "denied"}. Scope: {", ".join(self.scope) or "none"}'))
         elif text.startswith('/scope') and (text == '/scope' or text[6:7] == ' '):
             if self.task and not self.task.done():
                 self.write('Stop active work with /stop before changing scope.')
@@ -620,11 +674,15 @@ class InteractiveSession:
                 try:
                     self.set_scope(self.parse_scope(text[6:].strip()))
                     self.save()
-                    self.write(f'Scope: {self.scope}')
+                    self.write(success(f'Scope: {", ".join(self.scope)}') if self.scope
+                               else warning('Scope cleared — tools other than web search are blocked.'))
                 except ValueError as exc:
-                    self.write(str(exc))
+                    self.write(error(str(exc)))
         elif text.startswith('/'):
-            self.write('Unknown command. Use /help.')
+            import difflib
+            word = text.split()[0]
+            close = difflib.get_close_matches(word, sorted({c[0].split()[0] for c in COMMANDS} | {'/exit'}), n=1)
+            self.write(error(f'Unknown command {word}.' + (f' Did you mean {close[0]}?' if close else '') + ' Use /help.'))
         elif self.task and not self.task.done():
             self.steer(text)
         else:
@@ -633,16 +691,15 @@ class InteractiveSession:
 
     async def run(self, lines):
         if self.session_id:
-            self.write(f'Session: {self.session_id} (autosaved; /session for resume command)')
+            self.write(Notice(f'Session {self.session_id} · autosaved · /session for the resume command', 'muted'))
             if self.pending_request:
                 self.write('An interrupted request is saved. Use /continue or send a new instruction; no work resumes automatically.')
-        cfg = self.llm_config.get_config('scanner')
+        provider, model = self.model_label()
         self.write(TerminalBanner(
             f'Profile  {self.profile.name}\n'
-            f'Model    {cfg.provider} / {cfg.model or getattr(get_settings(), cfg.provider + "_model", "provider default")}\n'
-            f'Scope    {", ".join(self.scope) or "not set — use /scope HOST"}\n\n'
-            'Ctrl+O tools   Ctrl+G context   /steer guide   /stop cancel\n'
-            '/help all commands · Send a request when ready.'))
+            f'Model    {provider} / {model}\n'
+            f'Scope    {", ".join(self.scope) or "not set — use /scope HOST"}\n'
+            'Type a request and press Enter · / for commands · /help for keys'))
         try:
             async for line in lines:
                 if not await self.handle(line):
