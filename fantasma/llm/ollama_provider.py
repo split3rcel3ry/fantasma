@@ -210,7 +210,13 @@ class OllamaProvider(LLMProvider):
         return {
             "content": content,
             "thinking": thinking,
-            "history": {k: v for k, v in msg.items() if k in ("content", "thinking", "tool_calls")} if thinking else None,
+            # Replay the assistant's content and tool calls, but NOT its thinking.
+            # Qwen3/DeepSeek-style local reasoning models treat <think> as
+            # ephemeral: feeding a prior turn's chain-of-thought back makes them
+            # re-derive and repeat it. State lives in the tool results already in
+            # context, not in replayed reasoning. (thinking is still surfaced live
+            # to the UI via the "thinking" field above.)
+            "history": {k: v for k, v in msg.items() if k in ("content", "tool_calls")} if thinking else None,
             "stop_reason": "tool_use" if tool_calls else "end_turn",
             "usage": {"input": 0, "output": 0},
         }

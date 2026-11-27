@@ -109,6 +109,22 @@ class NativeHistoryTests(unittest.TestCase):
             provider.retain_thinking = False
             self.assertNotIn(key, normalize(prepare_messages(history, provider))[0])
 
+    def test_ollama_does_not_replay_prior_thinking(self):
+        # A Qwen/DeepSeek-style thinking model must not be re-fed its own prior
+        # <think> content: it is ephemeral and replaying it causes the model to
+        # re-derive and repeat its reasoning each turn.
+        from fantasma.llm.ollama_provider import OllamaProvider
+        provider = object.__new__(OllamaProvider)
+        parsed = provider._parse_chat_response({'message': {
+            'content': 'the answer', 'thinking': 'secret chain of thought',
+            'tool_calls': [{'function': {'name': 'http_fetch', 'arguments': {}}}]}})
+        # Still surfaced live for the UI...
+        self.assertEqual(parsed['thinking'], 'secret chain of thought')
+        # ...but never carried into the replay payload sent back to the model.
+        self.assertNotIn('thinking', parsed['history'])
+        self.assertIn('content', parsed['history'])
+        self.assertIn('tool_calls', parsed['history'])
+
     def test_gemini_signature_and_thought_resume_with_new_adapter(self):
         from google.genai import types
         from fantasma.llm.gemini_provider import GeminiProvider
