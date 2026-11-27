@@ -22,13 +22,21 @@ class FakeAgent:
         self.llm = None
         self._run_stalled = False
         self.history = []
+        self.contexts = []
+        # By default a run acts on the target; a research-only run sets tool names here.
+        self.tool_calls_per_run = [SimpleNamespace(tool_name='http_fetch')]
+        self.last_trace = SimpleNamespace(tool_calls=list(self.tool_calls_per_run),
+                                          messages=[], final_answer=None, final_message=None, final_reasoning=None)
 
     def inject_directive(self, text):
         self.directives.append(text)
 
     async def execute(self, assignment):
         self.runs += 1
+        self.contexts.append(assignment.context)
         self.seen_autocontinue = self.goal_autocontinue
+        self.last_trace = SimpleNamespace(tool_calls=list(self.tool_calls_per_run),
+                                          messages=[], final_answer=None, final_message=None, final_reasoning=None)
         outcome = self.script(self.runs, self.session.goal)
         if isinstance(outcome, Exception):
             return SimpleNamespace(success=False, error=str(outcome), reflection='', data={})
@@ -167,7 +175,31 @@ class LoopTests(GoalModeCase):
         self.assertEqual(session.agent.runs, session.GOAL_MAX_STALLED_RUNS)   # not just one
         self.assertEqual(session.goal.data['status'], 'paused')
         self.assertIn('restarting with a fresh context', self.text())
-        self.assertIn(f'Stalled {session.GOAL_MAX_STALLED_RUNS} runs in a row', self.text())
+        self.assertIn(f'{session.GOAL_MAX_STALLED_RUNS} runs in a row made no move against the target', self.text())
+        # Each restart must push a different vector, not replay the stuck request.
+        self.assertTrue(any('try a DIFFERENT vector' in c for c in session.agent.contexts))
+
+    async def test_research_only_runs_count_as_no_progress_and_push_to_act(self):
+        session = self.session()
+        session.agent.tool_calls_per_run = [SimpleNamespace(tool_name='web_search')]   # never touches the target
+        session.goal.create('Assess login', ['x'], limits={'checkin': 0})
+        session.start_request(session.goal_request(first=True), goal=True)
+        await session.task
+        self.assertEqual(session.agent.runs, session.GOAL_MAX_STALLED_RUNS)
+        self.assertEqual(session.goal.data['status'], 'paused')
+        self.assertIn('only researched', self.text())
+        self.assertIn('no move against the target', self.text())
+        self.assertTrue(any('ACT now' in c for c in session.agent.contexts))
+
+    async def test_a_run_that_acts_on_the_target_is_progress(self):
+        # Mixing a search with a real action still counts as acting on the target.
+        session = self.session(self.complete_on(2))
+        session.agent.tool_calls_per_run = [SimpleNamespace(tool_name='web_search'),
+                                            SimpleNamespace(tool_name='run_docker_tool')]
+        session.goal.create('Assess login', ['x'], limits={'checkin': 0})
+        session.start_request(session.goal_request(first=True), goal=True)
+        await session.task
+        self.assertEqual(session.goal.data['status'], 'complete')
 
     async def test_stall_recovers_when_a_later_run_makes_progress(self):
         session = self.session()
@@ -315,6 +347,17 @@ class PanelTests(GoalModeCase):
         self.assertNotIn('claimed', session.goal.briefing())           # bookkeeping stays out of the prompt
         await session.handle('/goal')
         self.assertIn('GOAL · ACTIVE', self.text())
+
+    async def test_active_goal_briefing_carries_attacker_mindset(self):
+        session = self.session()
+        session.goal.create('Assess login', ['x'], limits={'checkin': 0})
+        session.goal.data['status'] = 'active'
+        brief = session.goal.briefing()
+        self.assertIn('go around it, above it, below it', brief)
+        self.assertIn('BLOCKED only when progress needs something that only the user can grant', brief)
+        # The mindset is pursuit-only: a paused goal must not read as authorization to keep attacking.
+        session.goal.data['status'] = 'paused'
+        self.assertNotIn('go around it, above it, below it', session.goal.briefing())
 
     async def test_empty_panel_explains_goal_mode(self):
         session = self.session()

@@ -6,6 +6,24 @@ from fantasma.agents.tools import Tool
 # Bookkeeping kept out of the model's goal briefing.
 INTERNAL = ('updates', 'limits', 'runs', 'elapsed_s', 'spent_start', 'claimed', 'review_attempts', 'mode')
 
+# Injected while a goal is ACTIVE so the investigator pursues it like an adversary,
+# not a scanner — and keeps pivoting instead of concluding at the first wall.
+_ATTACKER_MINDSET = (
+    '\nPURSUE THIS LIKE AN ATTACKER, NOT A SCANNER:\n'
+    '- Work the attack chain, not isolated checks: map the reachable surface, find a way in, '
+    'then from any access ask what it unlocks next and chain it toward the goal. A reachable '
+    'service or a weakness that is merely present is not the goal — demonstrated access or impact is.\n'
+    '- Do not stop at a wall. If one vector is blocked, go around it, above it, below it: try other '
+    'services, parameters, versions, endpoints, auth and session paths, encodings, and misconfigurations. '
+    'Enumerate alternatives and take the next one.\n'
+    '- When the tools are not enough, write code: custom requests, enumeration across hosts, parsing output '
+    'for secrets or trust relationships, auth/credential tests. Follow every interesting thread fully before moving on.\n'
+    '- Never answer "nothing found" while any criterion is open and an untried vector remains, and never repeat an '
+    'identical failed attempt — change an input or the technique.\n'
+    '- Mark the goal BLOCKED only when progress needs something that only the user can grant (authorization for a new '
+    'in-scope host, credentials, out-of-band access) — never for a technical dead end you can route around. '
+    'Staying inside the authorized scope is the one hard wall; out-of-scope hosts are never touched.')
+
 
 def format_duration(seconds):
     seconds = int(max(0, seconds))
@@ -86,7 +104,8 @@ class InvestigationGoal:
                 + '\nOnly an active goal authorizes continued pursuit. Respect scope and user steering. '
                   'Use update_goal to record concrete progress, mark blocked when a prerequisite is missing, '
                   'or request completion only when every criterion is met, citing evidence. An independent reviewer must approve completion; address its feedback. Do not invent success. '
-                  'Follow the plan, adapting it when evidence says so, and pass criteria_met with the zero-based indexes you believe are satisfied.')
+                  'Follow the plan, adapting it when evidence says so, and pass criteria_met with the zero-based indexes you believe are satisfied.'
+                + (_ATTACKER_MINDSET if self.data.get('status') == 'active' else ''))
 
     def criterion_states(self):
         """Per criterion: 'verified' (reviewer), 'claimed' (investigator) or 'open'."""

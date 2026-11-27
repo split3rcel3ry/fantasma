@@ -99,9 +99,11 @@ class ProviderChainTests(unittest.IsolatedAsyncioTestCase):
                                      settings=settings(enable_browser=True))
         browser.assert_awaited_once_with('docs', 5, 'day')
         self.assertEqual(result['provider'], 'duckduckgo')
+        # With no real provider configured, a blocked DuckDuckGo fallback is a
+        # setup gap, not a transient failure — report it as unavailable.
         blocked = AsyncMock(return_value={'status': 'blocked', 'error': 'challenge'})
         result = await ws.web_search('docs', browser_search=blocked, settings=settings(enable_browser=True))
-        self.assertEqual(result['status'], 'failed')
+        self.assertEqual(result['status'], 'unavailable')
         self.assertEqual(result['attempts'][-1]['status'], 'blocked')
         result = await ws.web_search('docs', page=2, browser_search=browser, settings=settings(enable_browser=True))
         self.assertEqual(result['attempts'][-1]['status'], 'unsupported')

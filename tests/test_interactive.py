@@ -88,5 +88,14 @@ class ConversationTests(unittest.IsolatedAsyncioTestCase):
         await session.handle('Focus on authentication')
         session.agent.inject_directive.assert_called_once_with('Focus on authentication')
         await session.handle('/scope other.test')
-        self.assertEqual(session.scope, ['localhost'])
+        # Scope changes apply live now — no need to /stop the run first.
+        self.assertEqual(session.scope, ['other.test'])
+        self.assertTrue(any('next tool call' in str(o) for o in output))
         await session.stop()
+
+    async def test_scope_rejects_ports_and_non_hostnames(self):
+        for bad in ('20000', '502', 'iran电力.com', 'a.20000'):
+            with self.assertRaises(ValueError):
+                InteractiveSession.parse_scope(bad)
+        self.assertEqual(InteractiveSession.parse_scope('Example.com, *.api.test, 10.0.0.1, localhost'),
+                         ['*.api.test', '10.0.0.1', 'example.com', 'localhost'])

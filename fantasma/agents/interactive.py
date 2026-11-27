@@ -86,9 +86,11 @@ class InteractivePentester(PenTesterAgent):
             # after several consecutive stalled runs.
             self._run_stalled = True
             return None
-        return ('The user requested continued pursuit of the active goal. Take the next evidence-supported step, '
-                'or use update_goal to mark it complete with evidence or blocked with the missing prerequisite. '
-                'Do not repeat a status-only answer.\n' + self.goal.briefing())
+        return ('The user requested continued pursuit of the active goal. Do not stop while a criterion is open — '
+                'take a concrete next step, or a DIFFERENT attack vector (go around, above or below the wall you hit): '
+                'a different service, parameter, endpoint, version, or technique. Only mark blocked if a prerequisite '
+                'that just the user can grant is missing. Do not repeat a status-only answer or an identical failed attempt.\n'
+                + self.goal.briefing())
 
     def _build_progress_digest(self, iteration):
         return (f'[YOUR STATE] User-led request, step {iteration}/{self.max_iterations}.\n'
@@ -132,7 +134,7 @@ class InteractivePentester(PenTesterAgent):
 
 # (command, arguments, description) — also drives the console's completion menu.
 COMMANDS = (
-    ('/scope', 'HOST[,HOST]', 'Set authorized hosts (only while idle)'),
+    ('/scope', 'HOST[,HOST]', 'Set authorized hosts (allowed any time; applies to the next tool call)'),
     ('/scope approve', '', 'Approve the agent\'s pending scope request'),
     ('/scope deny', '', 'Deny the agent\'s pending scope request'),
     ('/status', '', 'Show scope, spend and finding count'),
@@ -508,7 +510,25 @@ class InteractiveSession:
 
     @staticmethod
     def parse_scope(text):
+        import ipaddress, re
         from urllib.parse import urlsplit
+        label = re.compile(r'^(?!-)[a-z0-9-]{1,63}(?<!-)$')
+
+        def valid_host(h):
+            # Accept an IP literal (v4/v6) or a DNS hostname, with an optional
+            # leading "*." wildcard. Reject bare numbers (ports like 20000/502),
+            # numeric TLDs, and non-ASCII — the model tends to pass those.
+            bare = h[2:] if h.startswith('*.') else h
+            if not bare:
+                return False
+            try:
+                ipaddress.ip_address(bare)
+                return True
+            except ValueError:
+                pass
+            labels = bare.split('.')
+            return all(label.match(l) for l in labels) and not labels[-1].isdigit()
+
         hosts = []
         for value in text.split(','):
             value = value.strip().lower()
@@ -517,8 +537,8 @@ class InteractiveSession:
             if any(c.isspace() for c in value) or '/' in value or '@' in value:
                 raise ValueError('Scope accepts hostnames (optionally *.example.test), not URLs or paths')
             host = urlsplit('//' + value).hostname
-            if not host:
-                raise ValueError(f'Invalid scope host: {value}')
+            if not host or not valid_host(host):
+                raise ValueError(f'Not a hostname or IP: {value} (ports, bare numbers and non-ASCII names are not scope)')
             hosts.append(host)
         return sorted(set(hosts))
 
@@ -673,7 +693,11 @@ class InteractiveSession:
     # ------------------------------------------------------------------
 
     CHECKIN_WAIT = 60
-    GOAL_MAX_STALLED_RUNS = 3   # consecutive idle-stalled runs before the goal pauses for review
+    GOAL_MAX_STALLED_RUNS = 3   # consecutive no-progress runs before the goal pauses for review
+    # Tools that research or do bookkeeping rather than act on the target. With scope set, a
+    # goal run that calls only these made no operational progress (librarian, not pentester).
+    NON_ACTION_TOOLS = frozenset({'web_search', 'security_advisories', 'get_goal', 'update_goal',
+                                  'create_goal', 'record_investigation', 'request_scope'})
 
     def goal_spent(self):
         d = self.goal.data
@@ -733,13 +757,24 @@ class InteractiveSession:
             if self.budget > 0 and self.cost.get_total() >= self.budget:
                 raise RuntimeError('Session budget reached')
             prompt = (
-                'You are planning an authorized security investigation goal. Do not investigate yet. '
-                'Return ONLY a JSON object {"criteria": [...], "plan": [...]}.\n'
-                '- criteria: 2-6 concrete completion criteria, each checkable from recorded tool evidence. '
-                'If the goal is an assessment, a criterion can be met by a well-evidenced negative result; '
-                'never require that a vulnerability exists.\n'
-                '- plan: 3-7 short ordered steps.\n'
-                f'Authorized scope: {", ".join(self.scope) or "none set (only web search and advisory lookups are allowed)"}. '
+                'You are planning an AUTHORIZED security engagement goal — plan it like an attacker, not a report '
+                'writer. Do not investigate yet. Return ONLY a JSON object {"criteria": [...], "plan": [...]}.\n'
+                '- criteria: 2-6 completion criteria that are OPERATIONAL outcomes demonstrated by acting on the '
+                'in-scope target, each verifiable from tool evidence YOU produce (the request or command you ran and '
+                'the response that proves the result). Order them along the attack chain, and make the FINAL '
+                'criterion the objective itself actually demonstrated — the access, foothold, or impact shown, not '
+                'described. A criterion that could be satisfied purely by web search, WHOIS, reading CVE lists, or '
+                'citing published diagrams is NOT acceptable — that is desk research, not the goal; turn such '
+                'background into a concrete action against the scope (confirm the version is live and reachable, '
+                'show the endpoint responds, demonstrate the technique works here). Two exceptions only: an '
+                'assessment/defensive objective, where a well-evidenced negative result is a valid outcome and you '
+                'never require that a vulnerability exists; and the no-scope case below, where only web search and '
+                'advisory lookups are possible.\n'
+                '- plan: 3-7 short ordered steps, each a concrete action against the scope (enumerate, probe, '
+                'authenticate, test, exploit, pivot) that moves toward the objective — not "search for" or '
+                '"cross-reference" steps unless one is genuinely needed to enable the next action.\n'
+                'Never require or assume access to any host outside the authorized scope.\n'
+                f'Authorized scope: {", ".join(self.scope) or "none set — only web search and advisory lookups are possible; say so in the plan rather than assuming target access"}. '
                 'Stay inside it.\n\nObjective: ' + objective)
             if previous:
                 prompt += ('\n\nCurrent draft: ' + json.dumps({'criteria': previous.get('criteria'), 'plan': previous.get('plan')},
@@ -838,24 +873,44 @@ class InteractiveSession:
                     self.goal.pause('The last run failed; see the error above, then /goal resume.')
                 if goal['status'] != 'active':
                     break
-                # A run that ended by idle-stalling (model rambled without a step
-                # or an update_goal) is restarted with fresh context; the goal is
-                # only paused once several runs in a row stall this way.
-                if getattr(self.agent, '_run_stalled', False):
+                # A run makes no progress if it rambled without a step (idle-stall)
+                # OR, with scope set, never acted on the target — only web search,
+                # advisory lookups and bookkeeping. Pure research is preparation,
+                # not pentesting, so it does not count as working the goal. Such a
+                # run is restarted with fresh context and a push to act; the goal
+                # pauses only after several no-progress runs in a row.
+                trace = getattr(self.agent, 'last_trace', None)
+                acted_on_target = bool(self.scope) and trace and any(
+                    tc.tool_name not in self.NON_ACTION_TOOLS for tc in trace.tool_calls)
+                researched_only = bool(self.scope) and not acted_on_target and not getattr(self.agent, '_run_stalled', False)
+                if getattr(self.agent, '_run_stalled', False) or researched_only:
                     consecutive_stalls += 1
                     if consecutive_stalls >= self.GOAL_MAX_STALLED_RUNS:
-                        self.goal.pause(f'Stalled {consecutive_stalls} runs in a row without a step toward the goal. '
-                                        'Review the plan or scope, then /goal resume.')
+                        self.goal.pause(f'{consecutive_stalls} runs in a row made no move against the target '
+                                        '(stalled, or only researched). Review the plan or scope, then /goal resume.')
                         break
                     self.agent.history = []   # clear a rambling context so the model can re-approach
-                    self.write(Notice(f'↻ Run {goal["runs"]} stalled; restarting with a fresh context '
+                    note = 'only researched; must act on the target' if researched_only else 'stalled'
+                    self.write(Notice(f'↻ Run {goal["runs"]} {note}; restarting with a fresh context '
                                       f'({consecutive_stalls}/{self.GOAL_MAX_STALLED_RUNS}).', 'muted'))
+                    self._stall_was_research = researched_only
                 else:
                     consecutive_stalls = 0
+                    self._stall_was_research = False
                 checkin = limits.get('checkin') or 0
                 if checkin and goal['runs'] % checkin == 0:
                     await self.goal_checkin()
-                request = self.goal_request(first=False)
+                # After a no-progress run, force a change of tack rather than retrying the stuck path.
+                if consecutive_stalls and getattr(self, '_stall_was_research', False):
+                    request = ('The previous run only researched the web and advisories — it never acted on the '
+                               'in-scope target. Stop searching and ACT now: enumerate, probe, authenticate against, '
+                               'or test an in-scope host and record what it returned.\n' + self.goal_request(first=False))
+                elif consecutive_stalls:
+                    request = ('The previous run stalled without making progress. Abandon that line of attack and '
+                               'try a DIFFERENT vector toward an open criterion — another service, parameter, '
+                               'endpoint, version, or technique you have not tried.\n' + self.goal_request(first=False))
+                else:
+                    request = self.goal_request(first=False)
         finally:
             if self.agent:
                 self.agent.goal_autocontinue = False
@@ -1099,16 +1154,14 @@ class InteractiveSession:
                 self.scope_request = None
                 self.write((success if approved else warning)(f'Scope request {"approved" if approved else "denied"}. Scope: {", ".join(self.scope) or "none"}'))
         elif text.startswith('/scope') and (text == '/scope' or text[6:7] == ' '):
-            if self.task and not self.task.done():
-                self.write('Stop active work with /stop before changing scope.')
-            else:
-                try:
-                    self.set_scope(self.parse_scope(text[6:].strip()))
-                    self.save()
-                    self.write(success(f'Scope: {", ".join(self.scope)}') if self.scope
-                               else warning('Scope cleared — tools other than web search are blocked.'))
-                except ValueError as exc:
-                    self.write(error(str(exc)))
+            try:
+                self.set_scope(self.parse_scope(text[6:].strip()))
+                self.save()
+                live = ' (takes effect on the next tool call)' if self.task and not self.task.done() else ''
+                self.write(success(f'Scope: {", ".join(self.scope)}{live}') if self.scope
+                           else warning('Scope cleared — tools other than web search are blocked.'))
+            except ValueError as exc:
+                self.write(error(str(exc)))
         elif text.startswith('/'):
             import difflib
             word = text.split()[0]

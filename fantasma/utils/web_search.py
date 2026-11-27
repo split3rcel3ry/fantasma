@@ -214,7 +214,11 @@ async def web_search(query, max_results=5, *, site=None, time_range=None, page=1
     finally:
         if owns_client:
             await client.aclose()
-    if all(a["status"] == "not_configured" for a in attempts):
+    # A real provider is SearXNG/Brave/Tavily. The DuckDuckGo browser fallback is
+    # almost always bot-challenged, so if it was the only thing that ran, this is
+    # a setup gap, not a transient failure — say so instead of implying a glitch.
+    real_ran = any(a["provider"] != "duckduckgo" and a["status"] != "not_configured" for a in attempts)
+    if not real_ran:
         return {"query": full_query, "status": "unavailable", "error": SETUP_HELP, "attempts": attempts}
     return {"query": full_query, "status": "failed", "attempts": attempts,
             "error": "Every configured search provider failed; see attempts. This does not mean there are no results."}
