@@ -49,5 +49,28 @@ class WildcardScopeMatchingTests(unittest.TestCase):
         self.assertTrue(host_in_scope("api.example.com", allowed))
 
 
+class IpAndCidrScopeMatchingTests(unittest.TestCase):
+    def test_bare_ip_entry_matches_only_itself(self):
+        allowed = {"203.0.113.9"}
+        self.assertTrue(host_in_scope("203.0.113.9", allowed))
+        self.assertFalse(host_in_scope("203.0.113.10", allowed))
+
+    def test_cidr_entry_matches_addresses_inside_it(self):
+        allowed = {"10.0.0.0/24"}
+        self.assertTrue(host_in_scope("10.0.0.5", allowed))
+        self.assertTrue(host_in_scope("10.0.0.254", allowed))
+        self.assertFalse(host_in_scope("10.0.1.5", allowed))
+
+    def test_ipv6_cidr(self):
+        self.assertTrue(host_in_scope("2001:db8::1", {"2001:db8::/32"}))
+        self.assertFalse(host_in_scope("2001:dead::1", {"2001:db8::/32"}))
+
+    def test_domain_does_not_cover_its_ip_and_vice_versa(self):
+        # An in-scope domain never implicitly authorizes a raw IP, and an IP
+        # range never authorizes a hostname.
+        self.assertFalse(host_in_scope("203.0.113.9", {"example.com"}))
+        self.assertFalse(host_in_scope("example.com", {"203.0.113.0/24"}))
+
+
 if __name__ == "__main__":
     unittest.main()

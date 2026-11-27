@@ -94,8 +94,11 @@ class ConversationTests(unittest.IsolatedAsyncioTestCase):
         await session.stop()
 
     async def test_scope_rejects_ports_and_non_hostnames(self):
-        for bad in ('20000', '502', 'iran电力.com', 'a.20000'):
+        for bad in ('20000', '502', 'iran电力.com', 'a.20000', '10.0.0.0/bad', 'http://x/y'):
             with self.assertRaises(ValueError):
                 InteractiveSession.parse_scope(bad)
         self.assertEqual(InteractiveSession.parse_scope('Example.com, *.api.test, 10.0.0.1, localhost'),
                          ['*.api.test', '10.0.0.1', 'example.com', 'localhost'])
+        # IPs and CIDR ranges are first-class and canonicalized.
+        self.assertEqual(InteractiveSession.parse_scope('10.0.0.5/24, 203.0.113.9, 2001:db8::/32'),
+                         ['10.0.0.0/24', '2001:db8::/32', '203.0.113.9'])

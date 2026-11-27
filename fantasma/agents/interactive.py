@@ -134,7 +134,7 @@ class InteractivePentester(PenTesterAgent):
 
 # (command, arguments, description) — also drives the console's completion menu.
 COMMANDS = (
-    ('/scope', 'HOST[,HOST]', 'Set authorized hosts (allowed any time; applies to the next tool call)'),
+    ('/scope', 'HOST|IP|CIDR[,...]', 'Set authorized hosts/IPs/ranges (allowed any time; applies to the next tool call)'),
     ('/scope approve', '', 'Approve the agent\'s pending scope request'),
     ('/scope deny', '', 'Deny the agent\'s pending scope request'),
     ('/status', '', 'Show scope, spend and finding count'),
@@ -534,11 +534,22 @@ class InteractiveSession:
             value = value.strip().lower()
             if not value:
                 continue
-            if any(c.isspace() for c in value) or '/' in value or '@' in value:
-                raise ValueError('Scope accepts hostnames (optionally *.example.test), not URLs or paths')
+            if any(c.isspace() for c in value) or '@' in value:
+                raise ValueError('Scope accepts hostnames (optionally *.example.test), IPs or CIDR ranges, not URLs or paths')
+            # IP address or CIDR range, parsed from the raw token so IPv6 works.
+            # str() canonicalizes (e.g. 10.0.0.1/24 -> 10.0.0.0/24) for matching.
+            try:
+                if '/' in value:
+                    hosts.append(str(ipaddress.ip_network(value, strict=False)))
+                    continue
+                hosts.append(str(ipaddress.ip_address(value)))
+                continue
+            except ValueError:
+                if '/' in value:
+                    raise ValueError(f'Not a hostname or CIDR range: {value}')
             host = urlsplit('//' + value).hostname
             if not host or not valid_host(host):
-                raise ValueError(f'Not a hostname or IP: {value} (ports, bare numbers and non-ASCII names are not scope)')
+                raise ValueError(f'Not a hostname, IP or CIDR range: {value} (ports, bare numbers and non-ASCII names are not scope)')
             hosts.append(host)
         return sorted(set(hosts))
 
