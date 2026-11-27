@@ -1,5 +1,6 @@
 """Ollama local LLM provider."""
 
+import asyncio
 import json
 import logging
 import re
@@ -21,9 +22,13 @@ class OllamaProvider(LLMProvider):
     def __init__(self, base_url: str | None = None):
         settings = get_settings()
         timeout_sec = settings.ollama_timeout or 300
+        self._timeout = timeout_sec
+        # The httpx read ceiling is deliberately generous: per-attempt limits
+        # (asyncio.wait_for below) govern failover, so a slow think=False pass
+        # over a large context is not cut short by the transport.
         self.client = ollama.AsyncClient(
             host=base_url or settings.ollama_base_url,
-            timeout=httpx.Timeout(timeout_sec, connect=30.0),
+            timeout=httpx.Timeout(timeout_sec * 3, connect=30.0),
         )
         self.model = settings.ollama_model
         self.base_url = base_url or settings.ollama_base_url
@@ -36,15 +41,58 @@ class OllamaProvider(LLMProvider):
             opts["num_ctx"] = self._num_ctx
         return opts
 
+    async def _chat(self, *, messages, num_predict, think, timeout, tools=None):
+        """One Ollama chat call bounded by a per-attempt timeout.
+
+        A per-call ``asyncio.wait_for`` lets a stalled think=True pass fail over
+        to the faster think=False retry quickly, instead of blocking on the
+        transport's (much larger) read ceiling.
+        """
+        kwargs = dict(
+            model=self.model,
+            messages=messages,
+            options=self._build_options(num_predict),
+            think=think,
+        )
+        if tools is not None:
+            kwargs["tools"] = tools
+        return await asyncio.wait_for(self.client.chat(**kwargs), timeout=timeout)
+
     async def analyze(self, prompt: str, context: str = "") -> str:
         full_prompt = f"Context:\n{context}\n\n{prompt}" if context else prompt
-        response = await self.client.chat(
-            model=self.model,
-            messages=[{"role": "user", "content": full_prompt}],
-            options=self._build_options(4096),
-            think=True,
-        )
-        return response["message"]["content"]
+        messages = [{"role": "user", "content": full_prompt}]
+        # Mirror chat_with_tools: try thinking first, then fall back to a faster
+        # non-thinking pass, and never raise — reflection/report callers degrade
+        # to their own summaries on an empty return rather than crashing.
+        attempts = [
+            {"think": True,  "timeout": self._timeout},
+            {"think": False, "timeout": self._timeout * 2},
+        ]
+        last_err = None
+        for i, attempt in enumerate(attempts):
+            try:
+                response = await self._chat(
+                    messages=messages, num_predict=4096,
+                    think=attempt["think"], timeout=attempt["timeout"],
+                )
+                msg = response["message"]
+                if hasattr(msg, "model_dump"):
+                    msg = msg.model_dump(exclude_none=True)
+                return msg.get("content", "") or ""
+            except (httpx.TimeoutException, asyncio.TimeoutError) as e:
+                last_err = e
+                if i < len(attempts) - 1:
+                    logger.warning(
+                        "Ollama analyze timeout (attempt %d/%d, think=%s) — retrying with think=False",
+                        i + 1, len(attempts), attempt["think"],
+                    )
+                    continue
+            except ollama.ResponseError as e:
+                last_err = e
+                logger.warning("Ollama analyze ResponseError: %s", e)
+                break
+        logger.error("Ollama analyze gave up after %d attempts: %s", len(attempts), last_err)
+        return ""
 
     async def generate_report(self, prompt: str) -> str:
         return await self.analyze(prompt)
@@ -82,24 +130,24 @@ class OllamaProvider(LLMProvider):
         #   2) think=False, halved num_predict — much faster
         #   3) give up, return error to agent loop
         attempts = [
-            {"think": True,  "num_predict": max_tokens},
-            {"think": False, "num_predict": max_tokens // 2},
+            {"think": True,  "num_predict": max_tokens,      "timeout": self._timeout},
+            {"think": False, "num_predict": max_tokens // 2, "timeout": self._timeout * 2},
         ]
 
         last_err = None
         for i, attempt in enumerate(attempts):
             try:
-                response = await self.client.chat(
-                    model=self.model,
+                response = await self._chat(
                     messages=normalized,
                     tools=ollama_tools,
-                    options=self._build_options(attempt["num_predict"]),
+                    num_predict=attempt["num_predict"],
                     think=attempt["think"],
+                    timeout=attempt["timeout"],
                 )
                 result = self._parse_chat_response(response)
                 self._wire_log_response(result)
                 return result
-            except httpx.TimeoutException as e:
+            except (httpx.TimeoutException, asyncio.TimeoutError) as e:
                 last_err = e
                 if i < len(attempts) - 1:
                     next_a = attempts[i + 1]

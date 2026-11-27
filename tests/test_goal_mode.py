@@ -20,6 +20,8 @@ class FakeAgent:
         self._sticky_directives = []
         self._directive_queue = asyncio.Queue()
         self.llm = None
+        self._run_stalled = False
+        self.history = []
 
     def inject_directive(self, text):
         self.directives.append(text)
@@ -154,6 +156,34 @@ class LoopTests(GoalModeCase):
         self.assertIn('Goal complete after 3 runs', self.text())
         self.assertIn('All criteria evidenced.', self.text())
 
+    async def test_stalled_runs_restart_with_fresh_context_then_pause(self):
+        session = self.session()
+        def script(run, goal):          # every run stalls (model rambles, no step)
+            session.agent._run_stalled = True
+        session.agent.script = script
+        session.goal.create('Assess login', ['x'], limits={'checkin': 0})
+        session.start_request(session.goal_request(first=True), goal=True)
+        await session.task
+        self.assertEqual(session.agent.runs, session.GOAL_MAX_STALLED_RUNS)   # not just one
+        self.assertEqual(session.goal.data['status'], 'paused')
+        self.assertIn('restarting with a fresh context', self.text())
+        self.assertIn(f'Stalled {session.GOAL_MAX_STALLED_RUNS} runs in a row', self.text())
+
+    async def test_stall_recovers_when_a_later_run_makes_progress(self):
+        session = self.session()
+        def script(run, goal):
+            if run < 3:
+                session.agent._run_stalled = True   # stall twice
+            else:
+                session.agent._run_stalled = False   # then make real progress and finish
+                goal.data.update(status='complete', review={'approved': True, 'feedback': 'done'})
+        session.agent.script = script
+        session.goal.create('Assess login', ['x'], limits={'checkin': 0})
+        session.start_request(session.goal_request(first=True), goal=True)
+        await session.task
+        self.assertEqual(session.agent.runs, 3)
+        self.assertEqual(session.goal.data['status'], 'complete')     # a stall did not kill the goal
+
     async def test_failed_run_pauses_goal(self):
         session = self.session(lambda run, goal: RuntimeError('provider down') if run == 2 else None)
         session.goal.create('Assess login', ['x'], limits={'checkin': 0})
@@ -222,6 +252,46 @@ class LoopTests(GoalModeCase):
         session.start_request = Mock()
         await session.handle('/goal resume')
         self.assertTrue(session.start_request.call_args.kwargs['goal'])
+
+
+class CompletionInstructionTests(unittest.TestCase):
+    """The in-run stall counter must track *consecutive* idle turns, not cumulative."""
+
+    def _agent(self):
+        from fantasma.agents.interactive import InteractivePentester
+        from fantasma.agents.goal import InvestigationGoal
+        a = object.__new__(InteractivePentester)
+        a.goal = InvestigationGoal()
+        a.goal.create('obj', ['c'], limits={'checkin': 0})
+        a.goal.data['status'] = 'active'
+        a.goal_idle_turns = 0
+        a.goal_max_idle_turns = 3
+        a._last_idle_iteration = 0
+        a._run_stalled = False
+        return a
+
+    def test_three_consecutive_idle_turns_end_the_run_as_stalled(self):
+        a = self._agent()
+        self.assertIsNotNone(a._completion_instruction(5))   # idle 1 — nudge
+        self.assertIsNotNone(a._completion_instruction(6))   # idle 2 — nudge
+        self.assertIsNone(a._completion_instruction(7))      # idle 3 — conclude
+        self.assertTrue(a._run_stalled)
+        self.assertEqual(a.goal.data['status'], 'active')    # goal stays active for a restart
+
+    def test_tool_progress_between_idles_resets_the_counter(self):
+        a = self._agent()
+        a._completion_instruction(5)                         # idle 1
+        a._completion_instruction(6)                         # idle 2 (consecutive)
+        # a tool ran at iteration 7, so the next idle lands at 9 — a gap resets the count
+        self.assertIsNotNone(a._completion_instruction(9))
+        self.assertEqual(a.goal_idle_turns, 1)
+        self.assertFalse(a._run_stalled)
+
+    def test_no_active_goal_allows_immediate_conclusion(self):
+        a = self._agent()
+        a.goal.data['status'] = 'paused'
+        self.assertIsNone(a._completion_instruction(5))
+        self.assertFalse(a._run_stalled)
 
 
 class PanelTests(GoalModeCase):

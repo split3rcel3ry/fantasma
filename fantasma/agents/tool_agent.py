@@ -345,8 +345,13 @@ class ToolAgent(BaseAgent):
     def _before_model_call(self):
         """Optional runtime checks for specialized interactive agents."""
 
-    def _completion_instruction(self):
-        """Return a continuation instruction, or None to allow a final response."""
+    def _completion_instruction(self, iteration):
+        """Return a continuation instruction, or None to allow a final response.
+
+        ``iteration`` is the 1-based step at which the model produced no tool
+        calls, letting subclasses distinguish consecutive stalls from an idle
+        turn that follows real progress.
+        """
         return None
 
     async def _run_with_tools(
@@ -674,7 +679,7 @@ class ToolAgent(BaseAgent):
                         )})
                     continue
 
-                continuation = self._completion_instruction()
+                continuation = self._completion_instruction(trace.iterations)
                 if continuation:
                     messages.append({"role": "assistant", "content": content, **reasoning_metadata})
                     messages.append({"role": "user", "content": continuation})

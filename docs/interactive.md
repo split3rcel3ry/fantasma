@@ -463,11 +463,14 @@ until it is done. A goal survives conversation turns and session resume.
 2. **Work.** After approval the session starts one run (up to `max_iterations`
    model steps and `max_tool_calls` tools), then another, each continuing from
    the recorded progress and plan. The agent reports progress with
-   `update_goal`, including which criteria it believes are met.
+   `update_goal`, including which criteria it believes are met. A run that
+   rambles — `goal_max_idle_turns` *consecutive* final answers with no tool
+   call or goal update (a real step resets that counter) — ends early and is
+   restarted with a fresh context, so one stuck run does not kill the goal.
 3. **Finish.** It stops when the independent reviewer accepts completion, the
    agent marks the goal blocked (a missing prerequisite such as scope or
-   credentials), it stalls (`goal_max_idle_turns` final answers without
-   progress), a run fails, a limit is reached, or you pause it.
+   credentials), a run fails, a limit is reached, `GOAL_MAX_STALLED_RUNS` runs
+   in a row stall, or you pause it.
 
 | Option | Default | Effect |
 | --- | --- | --- |

@@ -103,9 +103,10 @@ class BaseAgent(ABC):
 
         prompt = self._build_reflect_prompt(result, assignment)
         try:
-            return await self.llm.analyze(prompt)
-        except Exception:
-            logger.exception("%s: LLM reflection failed, using fallback", self.name)
+            reflection = await self.llm.analyze(prompt)
+            return reflection or self.summarize(result)
+        except Exception as e:
+            logger.warning("%s: LLM reflection failed (%s), using fallback", self.name, e)
             return self.summarize(result)
 
     def _build_reflect_prompt(self, result: Any, assignment: TaskAssignment) -> str:

@@ -30,6 +30,8 @@ class InteractivePentester(PenTesterAgent):
         self.goal = InvestigationGoal()
         self.goal_idle_turns = 0
         self.goal_max_idle_turns = 3
+        self._last_idle_iteration = 0   # for counting *consecutive* idle turns
+        self._run_stalled = False       # set when a run ends by idle-stalling, not progress
         # Goal mode: the session drives consecutive runs and enforces limits mid-run.
         self.goal_autocontinue = False
         self.goal_deadline = None      # time.monotonic() value
@@ -67,12 +69,22 @@ class InteractivePentester(PenTesterAgent):
             self.goal.pause('Goal spend limit reached.')
             raise RuntimeError('Goal spend limit reached; no further model calls will be made.')
 
-    def _completion_instruction(self):
+    def _completion_instruction(self, iteration):
         if not self.goal.data or self.goal.data['status'] != 'active':
             return None
-        self.goal_idle_turns += 1
+        # Count only *consecutive* idle turns: a tool call between two no-tool
+        # finals advances the iteration by more than one, so real progress
+        # resets the stall counter instead of accumulating toward a pause.
+        if iteration == self._last_idle_iteration + 1:
+            self.goal_idle_turns += 1
+        else:
+            self.goal_idle_turns = 1
+        self._last_idle_iteration = iteration
         if self.goal_idle_turns >= self.goal_max_idle_turns:
-            self.goal.pause('Repeated final responses without completing or blocking the goal. Review before resuming.')
+            # End this run as stalled, but leave the goal active — the session's
+            # goal_loop restarts with fresh context and only pauses the goal
+            # after several consecutive stalled runs.
+            self._run_stalled = True
             return None
         return ('The user requested continued pursuit of the active goal. Take the next evidence-supported step, '
                 'or use update_goal to mark it complete with evidence or blocked with the missing prerequisite. '
@@ -103,6 +115,8 @@ class InteractivePentester(PenTesterAgent):
     async def execute(self, assignment):
         self._cancel_reason = ""
         self.goal_idle_turns = 0
+        self._last_idle_iteration = 0
+        self._run_stalled = False
         result = await super().execute(assignment)
         if self.goal.data and self.goal.data['status'] == 'active' and not self.goal_autocontinue:
             self.goal.pause('Run stopped at its configured limit or encountered an error; review and resume explicitly.')
@@ -169,8 +183,10 @@ While work runs, new text steers it before the next model step.
 
 **Goal mode.** `/goal set OBJECTIVE` drafts checkable criteria and a plan for you
 to approve, then runs on its own, one run after another, until an independent
-reviewer accepts completion, the agent reports it is blocked or stalls, or a
-limit you set is reached (`--time 2h`, `--spend 5`; none by default). Every
+reviewer accepts completion, the agent reports it is blocked, or a limit you set
+is reached (`--time 2h`, `--spend 5`; none by default). A single run that rambles
+without taking a step is restarted with a fresh context; the goal only pauses
+for review after several runs in a row stall that way. Every
 `--checkin N` runs (default 5, `0` = never) it posts progress and continues after
 a minute unless you steer or pause. Type at any time to steer; Ctrl+C pauses.
 
@@ -657,6 +673,7 @@ class InteractiveSession:
     # ------------------------------------------------------------------
 
     CHECKIN_WAIT = 60
+    GOAL_MAX_STALLED_RUNS = 3   # consecutive idle-stalled runs before the goal pauses for review
 
     def goal_spent(self):
         d = self.goal.data
@@ -789,6 +806,7 @@ class InteractiveSession:
         if goal.get('spent_start') is None:
             goal['spent_start'] = self.cost.get_total()
         self.agent.goal_autocontinue = True
+        consecutive_stalls = 0
         try:
             while self.goal.data is goal and goal['status'] == 'active':
                 reason = self.goal_limit_reason()
@@ -820,6 +838,20 @@ class InteractiveSession:
                     self.goal.pause('The last run failed; see the error above, then /goal resume.')
                 if goal['status'] != 'active':
                     break
+                # A run that ended by idle-stalling (model rambled without a step
+                # or an update_goal) is restarted with fresh context; the goal is
+                # only paused once several runs in a row stall this way.
+                if getattr(self.agent, '_run_stalled', False):
+                    consecutive_stalls += 1
+                    if consecutive_stalls >= self.GOAL_MAX_STALLED_RUNS:
+                        self.goal.pause(f'Stalled {consecutive_stalls} runs in a row without a step toward the goal. '
+                                        'Review the plan or scope, then /goal resume.')
+                        break
+                    self.agent.history = []   # clear a rambling context so the model can re-approach
+                    self.write(Notice(f'↻ Run {goal["runs"]} stalled; restarting with a fresh context '
+                                      f'({consecutive_stalls}/{self.GOAL_MAX_STALLED_RUNS}).', 'muted'))
+                else:
+                    consecutive_stalls = 0
                 checkin = limits.get('checkin') or 0
                 if checkin and goal['runs'] % checkin == 0:
                     await self.goal_checkin()

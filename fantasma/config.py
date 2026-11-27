@@ -14,7 +14,7 @@ class Settings(BaseSettings):
     claude_model: str = Field(default="claude-sonnet-4-6")
     ollama_model: str = Field(default="llama3")
     ollama_base_url: str = Field(default="http://localhost:11434")
-    ollama_timeout: int = Field(default=120, description="Timeout in seconds for Ollama API calls (default 2 min)")
+    ollama_timeout: int = Field(default=300, description="Per-attempt timeout (seconds) for a thinking Ollama call; the non-thinking fallback gets double this. Large local reasoning models routinely exceed 2 min on big contexts.")
     ollama_num_ctx: int = Field(default=0, description="Context window size for Ollama (0 = model default)")
 
     # OpenAI-compatible provider (Novita AI, vLLM, remote Ollama, etc.)
