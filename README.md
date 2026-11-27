@@ -27,8 +27,10 @@ Profiles select methodology, model providers, coordination, and incentives.
 browser interaction, and web search with advisory lookups are available. You can use local
 models or hosted providers; a proprietary model service is not required.
 
-Interactive sessions support persistent [investigation goals](docs/interactive.md#persistent-investigation-goals).
-A separate reviewer checks recorded evidence before accepting goal completion.
+Interactive sessions have a [goal mode](docs/interactive.md#goal-mode): `/goal set OBJECTIVE`
+drafts checkable criteria and a plan for your approval, then the agent works run after
+run until a separate reviewer accepts the evidence, it is blocked, or a time or spend
+limit you set is reached.
 This does not independently reproduce a vulnerability.
 
 **Experimental software.** Use only on systems you own or are explicitly

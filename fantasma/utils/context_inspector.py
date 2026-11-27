@@ -46,7 +46,7 @@ class ContextInspector:
             return 'Current agent system instructions (also embedded in interactive requests)\n' + (
                 TerminalActivity.preview(agent.system_prompt) if agent and hasattr(agent, 'system_prompt') else 'Agent is not initialized. No prompt has been assembled.')
         if view == 'goal':
-            return s.goal.briefing()
+            return s.goal_panel() if hasattr(s, 'goal_panel') else s.goal.briefing()
         if view == 'plan':
             journal = agent.journal.entries if agent and hasattr(agent, 'journal') else s.saved_journal
             return 'Decision journal (agent-recorded observations, not independently verified)\n' + TerminalActivity.preview(journal)

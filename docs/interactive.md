@@ -443,25 +443,54 @@ resuming a session; the agent must request authorization again.
 
 To replace the whole scope yourself, use `/scope HOST[,HOST]` while idle.
 
-## Persistent investigation goals
+## Goal mode
 
-A goal gives an interactive investigation an objective and completion criteria
-that survive conversation turns and session resume. Explicitly ask the agent
-to create a goal, or start one directly:
+Goal mode lets the agent work on its own toward an objective, run after run,
+until it is done. A goal survives conversation turns and session resume.
 
 ```text
 /scope app.example.test
-/goal set Assess the supplied login flow and report evidence-backed access-control findings
-/goal
-/context goal
-/goal pause
-/goal resume
+/goal set --time 2h Assess the login flow and report evidence-backed access-control findings
+/goal approve
 ```
 
-`/goal set OBJECTIVE` replaces the existing goal, uses that objective as its
-completion criterion, and starts work. For multiple detailed criteria, explicitly
-ask the agent to create a goal with those criteria. Goals never authorize new
-hosts: use `/scope` or approve a `request_scope` request separately.
+1. **Plan.** `/goal set OBJECTIVE` asks the model, with no tools, for 2–6
+   completion criteria that can be checked from recorded evidence, plus a short
+   plan. Nothing runs yet. Review the proposal, then `/goal approve`, or
+   `/goal revise WHAT TO CHANGE` ("drop criterion 3, also cover password reset")
+   to have it re-planned. `--skip-plan` starts immediately with the objective as
+   the only criterion.
+2. **Work.** After approval the session starts one run (up to `max_iterations`
+   model steps and `max_tool_calls` tools), then another, each continuing from
+   the recorded progress and plan. The agent reports progress with
+   `update_goal`, including which criteria it believes are met.
+3. **Finish.** It stops when the independent reviewer accepts completion, the
+   agent marks the goal blocked (a missing prerequisite such as scope or
+   credentials), it stalls (`goal_max_idle_turns` final answers without
+   progress), a run fails, a limit is reached, or you pause it.
+
+| Option | Default | Effect |
+| --- | --- | --- |
+| `--time 2h` | none | Stop after this much active run time (`90m`, `1h30m`, or minutes) |
+| `--spend 5` | none | Stop after this many dollars of model spend on the goal |
+| `--checkin 5` | `5` | Every N runs, post progress and continue after a minute unless you steer or pause; `0` never pauses |
+| `--skip-plan` | off | Start without proposing criteria and a plan |
+| `--no-limit` | | Clear `--time`/`--spend` given earlier on the same line |
+
+Without limits a goal runs until it finishes, stalls or you stop it; the session
+budget still applies (local Ollama models cost nothing). Time and spend limits are
+checked before every model call, so a run stops mid-way when one is reached.
+
+While it works, the status bar shows `◎ Goal run 4 · 1/3 verified (1 claimed) · 12m/2h`,
+and each run starts with a `◎ Goal run N` line. `/goal`, or the inspector's Goal
+tab (Ctrl+G), shows the criteria checklist (☑ verified by the reviewer,
+◐ claimed by the agent, ☐ open), the plan, active time, spend, latest progress,
+evidence and reviewer feedback. Type at any time to steer the next step; text sent
+during a check-in also continues the goal immediately. Ctrl+C or `/goal pause`
+pauses it, and `/goal resume` continues where it stopped.
+
+Goals never authorize new hosts: use `/scope` or approve a `request_scope`
+request separately.
 
 The agent has three tools:
 
@@ -469,7 +498,7 @@ The agent has three tools:
 | --- | --- | --- |
 | `create_goal` | `objective`, `criteria` (array of strings) | Create only when the user explicitly requests a goal or autonomous pursuit; refuses to replace an unfinished goal |
 | `get_goal` | None | Return the objective, criteria, status, current progress, evidence, and latest 20 updates |
-| `update_goal` | `status`, `progress`, optional `evidence` | Record progress, mark blocked, or submit completion evidence for independent review |
+| `update_goal` | `status`, `progress`, optional `evidence`, optional `criteria_met` (indexes) | Record progress and claimed criteria, mark blocked, or submit completion evidence for independent review |
 
 While a goal is active, a final prose response does not automatically end the
 investigation. The runtime asks the agent to continue with an evidence-supported
@@ -488,10 +517,11 @@ The objective, criteria, progress and evidence are autosaved with the session.
 An active goal becomes paused when the session is restored. Reopening a session
 does **not** start model calls; explicitly resume when ready.
 
-Autonomous pursuit stays within the existing per-run iteration and tool-call
-limits. The runtime checks the cumulative session budget before each model call;
-one call can exceed the remaining estimated budget. Errors or run limits pause
-an unfinished goal. Repeated unresolved final answers also pause it:
+Each run stays within the per-run iteration and tool-call limits; in goal mode,
+reaching them starts the next run instead of pausing. The runtime checks the
+cumulative session budget before each model call; one call can exceed the
+remaining estimated budget. Errors pause an unfinished goal, and so do repeated
+unresolved final answers:
 
 ```toml
 [interaction]

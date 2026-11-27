@@ -30,6 +30,10 @@ class InteractivePentester(PenTesterAgent):
         self.goal = InvestigationGoal()
         self.goal_idle_turns = 0
         self.goal_max_idle_turns = 3
+        # Goal mode: the session drives consecutive runs and enforces limits mid-run.
+        self.goal_autocontinue = False
+        self.goal_deadline = None      # time.monotonic() value
+        self.goal_spend_cap = None     # absolute session spend
         for tool in self.goal.tools():
             self.tools.register(tool)
         self.on_scope_request = None
@@ -55,6 +59,13 @@ class InteractivePentester(PenTesterAgent):
         if self.cost_tracker and self.session_budget > 0 and self.cost_tracker.get_total() >= self.session_budget:
             self.goal.pause('Session budget reached.')
             raise RuntimeError('Session budget reached; no further model calls will be made.')
+        import time
+        if self.goal_deadline is not None and time.monotonic() >= self.goal_deadline:
+            self.goal.pause('Goal time limit reached.')
+            raise RuntimeError('Goal time limit reached; no further model calls will be made.')
+        if self.goal_spend_cap is not None and self.cost_tracker and self.cost_tracker.get_total() >= self.goal_spend_cap:
+            self.goal.pause('Goal spend limit reached.')
+            raise RuntimeError('Goal spend limit reached; no further model calls will be made.')
 
     def _completion_instruction(self):
         if not self.goal.data or self.goal.data['status'] != 'active':
@@ -93,7 +104,7 @@ class InteractivePentester(PenTesterAgent):
         self._cancel_reason = ""
         self.goal_idle_turns = 0
         result = await super().execute(assignment)
-        if self.goal.data and self.goal.data['status'] == 'active':
+        if self.goal.data and self.goal.data['status'] == 'active' and not self.goal_autocontinue:
             self.goal.pause('Run stopped at its configured limit or encountered an error; review and resume explicitly.')
         if result.success and self.last_trace:
             self.history = list(self.last_trace.messages)
@@ -111,11 +122,13 @@ COMMANDS = (
     ('/scope approve', '', 'Approve the agent\'s pending scope request'),
     ('/scope deny', '', 'Deny the agent\'s pending scope request'),
     ('/status', '', 'Show scope, spend and finding count'),
-    ('/goal', '', 'Inspect the persistent investigation goal'),
-    ('/goal set', 'TEXT', 'Set/replace a goal and start pursuing it'),
-    ('/goal pause', '', 'Pause the current goal'),
-    ('/goal resume', '', 'Resume the current goal'),
-    ('/goal clear', '', 'Clear the current goal'),
+    ('/goal', '', 'Show the goal: criteria checklist, plan, progress, limits'),
+    ('/goal set', '[--time 2h] [--spend 5] [--checkin 5] [--skip-plan] TEXT', 'Plan a goal for your approval, then work until it is done'),
+    ('/goal approve', '', 'Start the proposed goal'),
+    ('/goal revise', 'TEXT', 'Re-plan the goal with your changes'),
+    ('/goal pause', '', 'Pause goal mode (Ctrl+C also pauses)'),
+    ('/goal resume', '', 'Continue a paused or blocked goal'),
+    ('/goal clear', '', 'Discard the goal'),
     ('/continue', '', 'Continue the last interrupted request or unfinished goal'),
     ('/steer', 'TEXT', 'Queue guidance for the next model step'),
     ('/interrupt', 'TEXT', 'Cancel current work, then start a replacement request'),
@@ -154,7 +167,87 @@ While work runs, new text steers it before the next model step.
 | `Ctrl+C` | Stop current work (keeps your draft) |
 | `Esc` | Close the inspector; typing also returns to the chat |
 
+**Goal mode.** `/goal set OBJECTIVE` drafts checkable criteria and a plan for you
+to approve, then runs on its own, one run after another, until an independent
+reviewer accepts completion, the agent reports it is blocked or stalls, or a
+limit you set is reached (`--time 2h`, `--spend 5`; none by default). Every
+`--checkin N` runs (default 5, `0` = never) it posts progress and continues after
+a minute unless you steer or pause. Type at any time to steer; Ctrl+C pauses.
+
 Ctrl means Control (⌃ on Mac), not Command."""
+
+
+def parse_duration(text):
+    """'90m', '2h', '1h30m', '45s', or a bare number of minutes."""
+    import re
+    text = text.strip().lower()
+    if re.fullmatch(r'\d+(\.\d+)?', text):
+        seconds = float(text) * 60
+    else:
+        match = re.fullmatch(r'(?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s)?', text)
+        if not match or not any(match.groups()):
+            raise ValueError(f'Cannot read duration {text!r}; use e.g. 90m, 2h or 1h30m')
+        hours, minutes, secs = (int(g or 0) for g in match.groups())
+        seconds = hours * 3600 + minutes * 60 + secs
+    if seconds <= 0:
+        raise ValueError('Duration must be positive')
+    return seconds
+
+
+def extract_plan(text):
+    """The last complete JSON object in text that has a non-empty criteria list, or None."""
+    decoder = json.JSONDecoder()
+    found = None
+    index = text.find('{')
+    while index != -1:
+        try:
+            value, end = decoder.raw_decode(text, index)
+        except ValueError:
+            index = text.find('{', index + 1)
+            continue
+        if isinstance(value, dict) and isinstance(value.get('criteria'), list) and value['criteria']:
+            found = value
+        index = text.find('{', end)
+    return found
+
+
+def parse_goal_command(text):
+    """Split '/goal set' options from the objective; returns (objective, limits, skip_plan)."""
+    import re
+    limits, skip_plan = {'checkin': 5}, False
+    rest = text.strip()
+    while rest.startswith('--'):
+        flag, _, rest = rest.partition(' ')
+        rest = rest.lstrip()
+        if flag == '--skip-plan':
+            skip_plan = True
+            continue
+        if flag == '--no-limit':
+            limits.pop('time_s', None)
+            limits.pop('spend', None)
+            continue
+        if flag not in ('--time', '--spend', '--checkin'):
+            raise ValueError(f'Unknown option {flag}. Options: --time 2h, --spend 5, --checkin 5, --skip-plan')
+        value, _, rest = rest.partition(' ')
+        rest = rest.lstrip()
+        if not value:
+            raise ValueError(f'{flag} needs a value')
+        if flag == '--time':
+            limits['time_s'] = parse_duration(value)
+        elif flag == '--spend':
+            try:
+                limits['spend'] = float(value.lstrip('$'))
+            except ValueError:
+                raise ValueError('--spend takes a dollar amount, e.g. --spend 5') from None
+            if limits['spend'] <= 0:
+                raise ValueError('--spend must be positive')
+        else:
+            if not re.fullmatch(r'\d+', value):
+                raise ValueError('--checkin takes a number of runs (0 = never)')
+            limits['checkin'] = int(value)
+    if not rest or len(rest) > 1000:
+        raise ValueError('Use /goal set [--time 2h] [--spend 5] [--checkin 5] [--skip-plan] OBJECTIVE (1–1000 characters)')
+    return rest, limits, skip_plan
 
 
 HELP = _help_text()
@@ -262,6 +355,8 @@ class InteractiveSession:
         self.live_terminal = False
         self.pending_steering = []
         self.trace = []
+        self.checkin_event = None
+        self.goal_run_started = None
         self.store = None
         self.session_id = None
         self.saved_history = []
@@ -522,7 +617,8 @@ class InteractiveSession:
             self.agent.in_scope = list(scope)
             self.agent._allowed_domains = set(scope)
 
-    async def ask(self, text):
+    async def ask(self, text, goal_run=False):
+        ok = False
         try:
             await self.ensure_agent()
             for directive in self.pending_steering:
@@ -535,6 +631,7 @@ class InteractiveSession:
                 self.session_status = "idle"
                 self.write(MarkdownMessage(result.reflection or json.dumps(result.data, default=str)))
                 self.write_summary('Done')
+                ok = True
             else:
                 self.write(error(f'Work stopped: {result.error}'))
                 self.write_summary('Stopped after')
@@ -549,10 +646,221 @@ class InteractiveSession:
             self.save()
             self.pending_steering.clear()
             self.activity.finish()
-            if self.goal.data and self.goal.data['status'] in ('paused', 'blocked'):
+            if not goal_run and self.goal.data and self.goal.data['status'] in ('paused', 'blocked'):
                 self.write(warning(f"Goal {self.goal.data['status']}: {self.goal.data['progress']} (/goal to inspect; /goal resume to continue)"))
-        if not self.live_terminal and sys.stdin.isatty() and sys.stdout.isatty():
+        if not goal_run and not self.live_terminal and sys.stdin.isatty() and sys.stdout.isatty():
             print('you> ', end='', flush=True)
+        return ok
+
+    # ------------------------------------------------------------------
+    # Goal mode
+    # ------------------------------------------------------------------
+
+    CHECKIN_WAIT = 60
+
+    def goal_spent(self):
+        d = self.goal.data
+        if not d or d.get('spent_start') is None:
+            return None
+        return max(0.0, self.cost.get_total() - d['spent_start'])
+
+    def goal_elapsed(self):
+        import time
+        d = self.goal.data or {}
+        running = time.monotonic() - self.goal_run_started if self.goal_run_started else 0
+        return d.get('elapsed_s', 0) + running
+
+    def goal_panel(self):
+        return self.goal.panel(self.goal_spent())
+
+    def goal_status(self):
+        """Compact goal segment for the status bar, or None."""
+        from fantasma.agents.goal import format_duration
+        d = self.goal.data
+        if not d:
+            return None
+        if d['status'] == 'proposed':
+            return '◎ Goal plan ready — /goal approve or /goal revise …'
+        if d['status'] in ('paused', 'blocked'):
+            return f'◎ Goal {d["status"]} — /goal resume'
+        if d['status'] != 'active':
+            return None
+        states = self.goal.criterion_states()
+        verified, claimed = states.count('verified'), states.count('claimed')
+        limit = (d.get('limits') or {}).get('time_s')
+        return (f'◎ Goal run {d.get("runs", 0)} · {verified}/{len(states)} verified'
+                + (f' ({claimed} claimed)' if claimed else '')
+                + f' · {format_duration(self.goal_elapsed())}' + (f'/{format_duration(limit)}' if limit else ''))
+
+    def goal_limit_reason(self):
+        from fantasma.agents.goal import format_duration
+        d = self.goal.data
+        limits = d.get('limits') or {}
+        if limits.get('time_s') and d.get('elapsed_s', 0) >= limits['time_s']:
+            return f'Time limit reached ({format_duration(limits["time_s"])}).'
+        spent = self.goal_spent()
+        if limits.get('spend') and spent is not None and spent >= limits['spend']:
+            return f'Spend limit reached (${limits["spend"]:.2f}).'
+        if self.budget > 0 and self.cost.get_total() >= self.budget:
+            return f'Session budget reached (${self.budget:.2f}).'
+        return None
+
+    async def plan_goal(self, objective, limits, feedback=None):
+        """Ask the model for checkable criteria and a plan; nothing runs until /goal approve."""
+        import re
+        previous = self.goal.data if feedback else None
+        self.activity.begin()
+        self.activity.set_phase('Planning the goal')
+        try:
+            await self.ensure_agent()
+            if self.budget > 0 and self.cost.get_total() >= self.budget:
+                raise RuntimeError('Session budget reached')
+            prompt = (
+                'You are planning an authorized security investigation goal. Do not investigate yet. '
+                'Return ONLY a JSON object {"criteria": [...], "plan": [...]}.\n'
+                '- criteria: 2-6 concrete completion criteria, each checkable from recorded tool evidence. '
+                'If the goal is an assessment, a criterion can be met by a well-evidenced negative result; '
+                'never require that a vulnerability exists.\n'
+                '- plan: 3-7 short ordered steps.\n'
+                f'Authorized scope: {", ".join(self.scope) or "none set (only web search and advisory lookups are allowed)"}. '
+                'Stay inside it.\n\nObjective: ' + objective)
+            if previous:
+                prompt += ('\n\nCurrent draft: ' + json.dumps({'criteria': previous.get('criteria'), 'plan': previous.get('plan')},
+                                                             ensure_ascii=False)
+                           + '\nThe user asked for these changes; apply them: ' + feedback)
+            llm = self.agent.llm
+            # Reasoning models can spend thousands of tokens thinking before they answer.
+            response = await asyncio.wait_for(llm.chat_with_tools(
+                messages=[{'role': 'user', 'content': prompt}], tools=[], max_tokens=8000), timeout=900)
+            usage = response.get('usage', {})
+            self.cost.add_cost('llm_api', llm.estimate_cost(usage.get('input', 0), usage.get('output', 0),
+                                                            usage.get('cached_input', 0)), detail='goal-planner')
+            text = '\n'.join(b.get('text', '') if isinstance(b, dict) else getattr(b, 'text', '')
+                             for b in response.get('content', []))
+            # Prefer the answer; fall back to a complete plan the model drafted while reasoning.
+            data = extract_plan(text) or extract_plan(response.get('thinking') or '') or {}
+            criteria = [str(c).strip() for c in data.get('criteria', []) if str(c).strip()][:6]
+            plan = [str(p).strip() for p in data.get('plan', []) if str(p).strip()][:7]
+            if not criteria:
+                raise ValueError('the model did not return usable criteria')
+            keep = {k: previous[k] for k in ('runs', 'elapsed_s', 'spent_start') if previous and k in previous}
+            created = self.goal.propose(objective, criteria, plan, limits)
+            if 'error' in created:
+                raise ValueError(created['error'])
+            self.goal.data.update(keep)
+            self.save()
+            from fantasma.agents.goal import format_duration
+            limit_text = ' · '.join(filter(None, [
+                f'time limit {format_duration(limits["time_s"])}' if limits.get('time_s') else '',
+                f'spend limit ${limits["spend"]:.2f}' if limits.get('spend') else '',
+                f'check-in every {limits["checkin"]} runs' if limits.get('checkin') else 'no check-ins'])) or 'no limits'
+            self.write(MarkdownMessage(
+                f'### ◎ Proposed goal\n{objective}\n\n**Done when**\n'
+                + '\n'.join(f'{i}. {c}' for i, c in enumerate(criteria, 1))
+                + ('\n\n**Plan**\n' + '\n'.join(f'{i}. {step}' for i, step in enumerate(plan, 1)) if plan else '')
+                + f'\n\n_{limit_text}_\n\n`/goal approve` to start · `/goal revise WHAT TO CHANGE` · `/goal clear` to discard'))
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            self.write(error(f'Goal planning failed: {exc}. Try again, or start without a plan: '
+                             f'/goal set --skip-plan {objective}'))
+        finally:
+            self.activity.finish()
+
+    def goal_request(self, first):
+        if first:
+            return ('Pursue this explicitly requested goal. Start with the first plan step.\n' + self.goal.briefing())
+        return ('Continue pursuing the investigation goal. Review progress and evidence so far, do not repeat '
+                'completed work, and take the next step of the plan. Call update_goal (with criteria_met) after '
+                'meaningful progress, mark it blocked if a prerequisite is missing, or request completion with '
+                'evidence once every criterion is met.\n' + self.goal.briefing())
+
+    async def goal_loop(self, request):
+        """Run request after request until the goal ends, stalls, hits a limit, or the user pauses it."""
+        import time
+        from fantasma.agents.goal import format_duration
+        goal = self.goal.data
+        try:
+            await self.ensure_agent()
+        except Exception as exc:
+            self.goal.pause('Could not start the agent.')
+            self.write(error(f'Session error: {exc}'))
+            return
+        if goal.get('spent_start') is None:
+            goal['spent_start'] = self.cost.get_total()
+        self.agent.goal_autocontinue = True
+        try:
+            while self.goal.data is goal and goal['status'] == 'active':
+                reason = self.goal_limit_reason()
+                if reason:
+                    self.goal.pause(reason)
+                    break
+                limits = goal.get('limits') or {}
+                remaining = limits['time_s'] - goal.get('elapsed_s', 0) if limits.get('time_s') else None
+                self.agent.goal_deadline = time.monotonic() + remaining if remaining is not None else None
+                self.agent.goal_spend_cap = (goal['spent_start'] + limits['spend']) if limits.get('spend') else None
+                goal['runs'] = goal.get('runs', 0) + 1
+                self.write(Notice(f'◎ Goal run {goal["runs"]}'
+                                  + (f' · {goal["progress"][:160]}' if goal['runs'] > 1 and goal.get('progress') else ''),
+                                  'muted'))
+                self.pending_request = request
+                self.session_status = 'running'
+                self.save()
+                self.activity.begin()
+                self.goal_run_started = time.monotonic()
+                try:
+                    ok = await self.ask(request, goal_run=True)
+                finally:
+                    goal['elapsed_s'] = goal.get('elapsed_s', 0) + time.monotonic() - self.goal_run_started
+                    self.goal_run_started = None
+                    self.save()
+                if self.goal.data is not goal:
+                    return
+                if not ok and goal['status'] == 'active':
+                    self.goal.pause('The last run failed; see the error above, then /goal resume.')
+                if goal['status'] != 'active':
+                    break
+                checkin = limits.get('checkin') or 0
+                if checkin and goal['runs'] % checkin == 0:
+                    await self.goal_checkin()
+                request = self.goal_request(first=False)
+        finally:
+            if self.agent:
+                self.agent.goal_autocontinue = False
+                self.agent.goal_deadline = self.agent.goal_spend_cap = None
+        if self.goal.data is not goal:
+            return
+        runs, took = goal.get('runs', 0), format_duration(goal.get('elapsed_s', 0))
+        if goal['status'] == 'complete':
+            review = goal.get('review') or {}
+            self.write(success(f'◎ Goal complete after {runs} run{"s" * (runs != 1)} ({took}). '
+                               f'Reviewer: {review.get("feedback", "approved")}'))
+        elif goal['status'] == 'blocked':
+            self.write(warning(f'◎ Goal blocked after {runs} runs: {goal.get("progress", "")}\n'
+                               'Fix the blocker (scope, credentials, access), then /goal resume.'))
+        elif goal['status'] == 'paused':
+            self.write(warning(f'◎ Goal paused after {runs} runs ({took}): {goal.get("progress", "")}\n'
+                               '/goal to review · /goal resume to continue · /goal revise to change it'))
+
+    async def goal_checkin(self):
+        from fantasma.agents.goal import format_duration
+        goal = self.goal.data
+        states = self.goal.criterion_states()
+        self.checkin_event = asyncio.Event()
+        self.activity.begin()
+        self.activity.set_phase('Goal check-in: continuing in a minute unless you pause or steer')
+        self.write(warning(
+            f'◎ Check-in after {goal["runs"]} runs · {format_duration(goal.get("elapsed_s", 0))} · criteria '
+            f'{states.count("verified")} verified, {states.count("claimed")} claimed of {len(states)}\n'
+            f'Latest: {goal.get("progress") or "no progress recorded yet"}\n'
+            f'Continuing in {self.CHECKIN_WAIT}s. Type to steer and continue now · /goal pause to stop · /goal to review.'))
+        try:
+            await asyncio.wait_for(self.checkin_event.wait(), self.CHECKIN_WAIT)
+        except (asyncio.TimeoutError, TimeoutError):
+            pass
+        finally:
+            self.checkin_event = None
+            self.activity.finish()
 
     def write_summary(self, label):
         summary = self.activity.summary()
@@ -580,7 +888,7 @@ class InteractiveSession:
             while not self.agent._directive_queue.empty():
                 self.agent._directive_queue.get_nowait()
 
-    def start_request(self, text):
+    def start_request(self, text, goal=False):
         self.pending_request = text
         self.session_status = "running"
         self.save()
@@ -590,7 +898,7 @@ class InteractiveSession:
                                'Add targets with /scope HOST (for example /scope example.com).'))
         if not self.live_terminal:
             self.write('Thinking… 👻 Consulting the packet spirits. (/stop to cancel)')
-        self.task = asyncio.create_task(self.ask(text))
+        self.task = asyncio.create_task(self.goal_loop(text) if goal else self.ask(text))
 
     def steer(self, text):
         self.pending_request += f"\nAdditional guidance: {text}"
@@ -599,6 +907,10 @@ class InteractiveSession:
             self.agent.inject_directive(text)
         else:
             self.pending_steering.append(text)
+        if self.checkin_event is not None:
+            self.checkin_event.set()
+            self.write(Notice('Guidance noted; continuing the goal now.', 'muted'))
+            return
         self.write(Notice('Steering queued for the next model step; the current tool continues.', 'muted'))
 
     async def handle(self, line):
@@ -638,34 +950,62 @@ class InteractiveSession:
                 self.start_request(guidance)
         elif text == '/goal' or text.startswith('/goal '):
             command = text[len('/goal'):].strip()
+            verb, _, argument = command.partition(' ')
             if not command:
-                self.write(self.goal.briefing())
-            elif command == 'pause':
+                self.write(self.goal_panel())
+            elif verb in ('pause', 'stop') and not argument:
+                was_active = bool(self.goal.data and self.goal.data['status'] == 'active')
                 await self.stop()
-                self.write(self.goal.briefing())
-            elif command == 'clear':
+                self.write(warning('Goal paused. /goal resume to continue.') if was_active else self.goal_panel())
+            elif verb == 'clear' and not argument:
                 await self.stop()
                 self.goal.data = None
                 self.save()
                 self.write('Goal cleared.')
-            elif command == 'resume':
-                if self.task and not self.task.done():
+            elif verb == 'approve' and not argument:
+                if self.busy:
+                    self.write('Work is already running. /goal pause first.')
+                elif self.goal.approve():
+                    self.save()
+                    self.start_request(self.goal_request(first=True), goal=True)
+                else:
+                    self.write('No proposed goal is waiting. /goal set OBJECTIVE drafts one.')
+            elif verb == 'revise':
+                if not argument:
+                    self.write('Use /goal revise WHAT TO CHANGE, for example: /goal revise drop criterion 3, also check password reset')
+                elif not self.goal.data or self.goal.data['status'] == 'complete':
+                    self.write('No goal to revise. /goal set OBJECTIVE drafts one.')
+                else:
+                    await self.stop()
+                    data = self.goal.data
+                    self.task = asyncio.create_task(self.plan_goal(data['objective'], data.get('limits') or {'checkin': 5}, argument))
+            elif verb == 'resume' and not argument:
+                if self.busy:
                     self.write('Work is already running.')
+                elif self.goal.data and self.goal.data['status'] == 'proposed':
+                    self.write('This goal has not started yet. /goal approve to start it.')
                 elif self.goal.resume():
-                    self.start_request('Resume the investigation goal. Review prior evidence before repeating actions.\n' + self.goal.briefing())
+                    self.start_request('Resume the investigation goal. Review prior evidence before repeating actions.\n'
+                                       + self.goal.briefing(), goal=True)
                 else:
                     self.write('No unfinished goal to resume.')
-            elif command.startswith('set '):
-                objective = command[4:].strip()
-                if not objective or len(objective) > 1000:
-                    self.write('Use /goal set OBJECTIVE (1–1000 characters).')
+            elif verb == 'set':
+                try:
+                    objective, limits, skip_plan = parse_goal_command(argument)
+                except ValueError as exc:
+                    self.write(error(str(exc)))
                 else:
                     await self.stop()
                     self.goal.data = None
-                    self.goal.create(objective, [objective])
-                    self.start_request('Pursue this explicitly requested goal.\n' + self.goal.briefing())
+                    if skip_plan:
+                        self.goal.create(objective, [objective], limits=limits)
+                        self.start_request(self.goal_request(first=True), goal=True)
+                    else:
+                        self.write(Notice('◎ Drafting criteria and a plan for your approval…', 'muted'))
+                        self.task = asyncio.create_task(self.plan_goal(objective, limits))
             else:
-                self.write('Usage: /goal [set OBJECTIVE|pause|resume|clear]')
+                self.write(error('Usage: /goal [set [--time 2h] [--spend 5] [--checkin 5] [--skip-plan] OBJECTIVE'
+                                 '|approve|revise TEXT|pause|resume|clear]'))
         elif text == '/session':
             self.write(f'Session: {self.session_id or "not persisted"}\nResume: fantasma full --resume-session {self.session_id or "ID"}')
         elif text == '/export':
@@ -681,12 +1021,12 @@ class InteractiveSession:
             if self.task and not self.task.done():
                 self.write('Work is already running. Use /steer, /interrupt, or /stop.')
             elif self.pending_request:
-                self.goal.resume()
+                goal = self.goal.resume()
                 request = self.pending_request
                 observations = self.activity.peek() if self.activity.calls else json.dumps(self.saved_observations, ensure_ascii=False)
-                self.start_request('Continue the interrupted request below. Review existing findings and context before repeating actions.\n' + request + '\nRecent tool observations (may be truncated):\n' + observations)
+                self.start_request('Continue the interrupted request below. Review existing findings and context before repeating actions.\n' + request + '\nRecent tool observations (may be truncated):\n' + observations, goal=goal)
             elif self.goal.resume():
-                self.start_request('Resume the investigation goal.\n' + self.goal.briefing())
+                self.start_request('Resume the investigation goal.\n' + self.goal.briefing(), goal=True)
             else:
                 self.write('No interrupted request or unfinished goal. Send a new instruction.')
         elif text == '/help':

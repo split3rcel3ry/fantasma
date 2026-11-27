@@ -165,4 +165,4 @@ into investigation, while failures or review limits pause the goal;
 the interactive progress digest includes its current snapshot. The tool-agent
 completion hook requests another step while a goal is active, bounded by the
 normal run limits and `interaction.goal_max_idle_turns`. Session restore pauses
-active goals. See [goal controls and tool reference](../interactive.md#persistent-investigation-goals).
+active goals. See [goal controls and tool reference](../interactive.md#goal-mode).

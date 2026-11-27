@@ -355,6 +355,9 @@ class TerminalConsole:
             return [('class:status.warn', ' ⚠ Waiting for you: scope request for '
                      + ', '.join(pending['hosts']) + ' — /scope approve or /scope deny')]
         line = s.activity.status_line()
+        goal = s.goal_status() if hasattr(s, 'goal_status') else None
+        if goal:
+            line = ' ' + goal + '  ·' + line
         if not self.follow:
             line += '  ·  ↑ scrolled back — Ctrl+L for latest'
         return [('class:status.busy' if s.activity.started is not None else 'class:status', line)]
