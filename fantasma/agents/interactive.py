@@ -138,6 +138,7 @@ COMMANDS = (
     ('/scope approve', '', 'Approve the agent\'s pending scope request'),
     ('/scope deny', '', 'Deny the agent\'s pending scope request'),
     ('/status', '', 'Show scope, spend and finding count'),
+    ('/model', '[PROVIDER] MODEL', 'Switch the LLM live (allowed any time; applies from the next model step)'),
     ('/goal', '', 'Show the goal: criteria checklist, plan, progress, limits'),
     ('/goal set', '[--time 2h] [--spend 5] [--checkin 5] [--skip-plan] TEXT', 'Plan a goal for your approval, then work until it is done'),
     ('/goal approve', '', 'Start the proposed goal'),
@@ -450,6 +451,37 @@ class InteractiveSession:
         cfg = self.llm_config.get_config('scanner')
         model = cfg.model or getattr(get_settings(), cfg.provider + "_model", None) or "provider default"
         return cfg.provider, model
+
+    _PROVIDERS = ('claude', 'openai', 'ollama', 'gemini', 'vertex')
+
+    def set_model(self, spec):
+        """Switch the worker LLM at runtime. `spec` is either 'MODEL' (keep the
+        current provider) or 'PROVIDER MODEL' (e.g. 'openai deepseek/deepseek-v4.1-flash',
+        'claude claude-sonnet-4-6', 'ollama qwen3.5:9b'). A bare provider name
+        switches to that provider's default model. Rebuilds the provider and,
+        if an agent already exists, swaps it in so the next model step uses it.
+        Returns (provider, model_label). Raises ValueError if the provider can't
+        be built or lacks tool support, leaving the current model unchanged.
+        """
+        from fantasma.agents.llm_config import AgentLLMConfig
+        parts = spec.split()
+        current = self.llm_config.default_worker
+        if parts and parts[0].lower() in self._PROVIDERS:
+            provider, model = parts[0].lower(), ' '.join(parts[1:]).strip()
+        else:
+            provider, model = current.provider, spec.strip()
+        self.llm_config.default_worker = AgentLLMConfig(provider=provider, model=model)
+        llm = create_llm_for_agent('scanner', self.llm_config)
+        if llm is None or not llm.supports_tool_use:
+            self.llm_config.default_worker = current
+            raise ValueError(
+                f'Could not switch to {provider} / {model or "default"} — provider '
+                'unavailable (missing API key?) or it has no tool support. Model unchanged.')
+        if self.agent is not None:
+            self.agent.llm = llm
+        self.goal_reviewer = None  # rebuilt lazily with the new model
+        self.save()
+        return provider, model or 'provider default'
 
     def model_finished(self, *args):
         self.activity.llm_finished(*args)
@@ -1151,6 +1183,21 @@ class InteractiveSession:
                 self.write('Usage: /peek [ID|on|off]')
         elif text == '/status':
             self.write(f'Scope: {self.scope}; spend: ${self.cost.get_total():.4f}; findings: {self.memory.findings_count}')
+        elif text == '/model' or text.startswith('/model '):
+            spec = text[len('/model'):].strip()
+            if not spec:
+                provider, model = self.model_label()
+                self.write(f'Model: {provider} / {model}\n'
+                           'Switch with  /model MODEL  (keep provider)  or  /model PROVIDER MODEL\n'
+                           'e.g. /model openai deepseek/deepseek-v4.1-flash · /model claude claude-sonnet-4-6 · /model ollama qwen3.5:9b')
+            else:
+                try:
+                    provider, model = self.set_model(spec)
+                except ValueError as exc:
+                    self.write(error(str(exc)))
+                else:
+                    live = ' (applies from the next model step)' if self.task and not self.task.done() else ''
+                    self.write(success(f'Model: {provider} / {model}{live}'))
         elif text in ('/scope approve', '/scope deny'):
             pending = self.scope_request
             if pending is None or pending['future'].done():

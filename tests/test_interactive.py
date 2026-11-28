@@ -93,6 +93,50 @@ class ConversationTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(any('next tool call' in str(o) for o in output))
         await session.stop()
 
+    async def test_model_switch_live_updates_config_and_agent(self):
+        profile = load_profile('interactive')
+        session = InteractiveSession(profile, profile.llm, SimpleNamespace(targets=None, budget=1), [], lambda t: None)
+        provider_before = session.llm_config.default_worker.provider
+        fake = SimpleNamespace(supports_tool_use=True)
+        with patch('fantasma.agents.interactive.create_llm_for_agent', return_value=fake):
+            # Bare model id keeps the current provider.
+            provider, model = session.set_model('qwen/qwen3-vl-plus')
+        self.assertEqual(provider, provider_before)
+        self.assertEqual(session.llm_config.default_worker.model, 'qwen/qwen3-vl-plus')
+        # 'PROVIDER MODEL' switches both, and a live agent gets the new provider.
+        session.agent = Mock()
+        with patch('fantasma.agents.interactive.create_llm_for_agent', return_value=fake):
+            session.set_model('claude claude-sonnet-4-6')
+        self.assertEqual((session.llm_config.default_worker.provider, session.llm_config.default_worker.model),
+                         ('claude', 'claude-sonnet-4-6'))
+        self.assertIs(session.agent.llm, fake)
+
+    async def test_model_switch_rejects_unbuildable_provider_and_keeps_current(self):
+        profile = load_profile('interactive')
+        session = InteractiveSession(profile, profile.llm, SimpleNamespace(targets=None, budget=1), [], lambda t: None)
+        before = session.llm_config.default_worker
+        with patch('fantasma.agents.interactive.create_llm_for_agent', return_value=None):
+            with self.assertRaises(ValueError):
+                session.set_model('openai bogus/model')
+        self.assertIs(session.llm_config.default_worker, before)
+        # A provider that builds but can't call tools is also rejected.
+        with patch('fantasma.agents.interactive.create_llm_for_agent',
+                   return_value=SimpleNamespace(supports_tool_use=False)):
+            with self.assertRaises(ValueError):
+                session.set_model('ollama foundation-sec:8b')
+        self.assertIs(session.llm_config.default_worker, before)
+
+    async def test_model_command_shows_then_switches(self):
+        profile = load_profile('interactive')
+        output = []
+        session = InteractiveSession(profile, profile.llm, SimpleNamespace(targets=None, budget=1), [], output.append)
+        await session.handle('/model')
+        self.assertTrue(any('Model:' in str(o) for o in output))
+        with patch('fantasma.agents.interactive.create_llm_for_agent',
+                   return_value=SimpleNamespace(supports_tool_use=True)):
+            await session.handle('/model openai qwen/qwen3-vl-plus')
+        self.assertEqual(session.llm_config.default_worker.model, 'qwen/qwen3-vl-plus')
+
     async def test_scope_rejects_ports_and_non_hostnames(self):
         for bad in ('20000', '502', 'iran电力.com', 'a.20000', '10.0.0.0/bad', 'http://x/y'):
             with self.assertRaises(ValueError):
