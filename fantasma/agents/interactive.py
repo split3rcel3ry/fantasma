@@ -452,6 +452,64 @@ class InteractiveSession:
         model = cfg.model or getattr(get_settings(), cfg.provider + "_model", None) or "provider default"
         return cfg.provider, model
 
+    @staticmethod
+    def _message_text(content):
+        """Readable text from a message's content (str or block list), skipping
+        tool_use / tool_result / image blocks."""
+        if isinstance(content, str):
+            return content.strip()
+        if isinstance(content, list):
+            parts = [b.get('text') or '' for b in content
+                     if isinstance(b, dict) and b.get('type') == 'text']
+            return '\n'.join(p for p in parts if p).strip()
+        return ''
+
+    @classmethod
+    def _history_turns(cls, history):
+        """Collapse a saved message list into (request, answer) pairs: each genuine
+        user request paired with the final prose the agent produced in response.
+        Tool-result user messages and tool-call-only assistant steps are skipped."""
+        def is_tool_result(content):
+            return isinstance(content, list) and any(
+                isinstance(b, dict) and b.get('type') == 'tool_result' for b in content)
+        turns, request, answers = [], None, []
+        for msg in history or []:
+            if not isinstance(msg, dict):
+                continue
+            role, content = msg.get('role'), msg.get('content')
+            if role == 'user' and not is_tool_result(content):
+                if request is not None:
+                    turns.append((request, answers[-1] if answers else ''))
+                request, answers = cls._message_text(content), []
+            elif role == 'assistant':
+                text = cls._message_text(content)
+                if text:
+                    answers.append(text)
+        if request is not None:
+            turns.append((request, answers[-1] if answers else ''))
+        return turns
+
+    def replay_history(self, max_turns=6, clip=1500):
+        """After a resume, redraw a readable recap of the prior exchange so the
+        user sees where they left off — the model keeps the full context either
+        way; this only affects what the terminal shows."""
+        turns = self._history_turns(self.saved_history)
+        if not turns:
+            return
+        shown = turns[-max_turns:]
+        omitted = len(turns) - len(shown)
+        clipped = lambda t: (t[:clip] + ' …') if len(t) > clip else t
+        lines = [f'## Where we left off · {len(turns)} earlier turn{"s" if len(turns) != 1 else ""}'
+                 + (f' ({omitted} older hidden)' if omitted else '')]
+        for request, answer in shown:
+            if request:
+                lines.append(f'\n**you ▸** {clipped(request)}')
+            if answer:
+                lines.append(f'\n{clipped(answer)}')
+            lines.append('\n---')
+        lines.append('\n*Full context is restored for the model. `/context messages` for the raw history, `/export` to save it.*')
+        self.write(MarkdownMessage('\n'.join(lines)) if self.live_terminal else '\n'.join(lines))
+
     _PROVIDERS = ('claude', 'openai', 'ollama', 'gemini', 'vertex')
 
     def set_model(self, spec):
@@ -1242,6 +1300,8 @@ class InteractiveSession:
             f'Model    {provider} / {model}\n'
             f'Scope    {", ".join(self.scope) or "not set — use /scope HOST"}\n'
             'Type a request and press Enter · / for commands · /help for keys'))
+        if self.saved_history:
+            self.replay_history()
         try:
             async for line in lines:
                 if not await self.handle(line):

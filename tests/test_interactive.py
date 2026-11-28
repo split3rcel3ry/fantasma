@@ -137,6 +137,45 @@ class ConversationTests(unittest.IsolatedAsyncioTestCase):
             await session.handle('/model openai qwen/qwen3-vl-plus')
         self.assertEqual(session.llm_config.default_worker.model, 'qwen/qwen3-vl-plus')
 
+    async def test_history_turns_pairs_requests_with_final_answers(self):
+        history = [
+            {'role': 'user', 'content': 'Map the login flow'},
+            {'role': 'assistant', 'content': [{'type': 'text', 'text': 'Starting recon.'},
+                                              {'type': 'tool_use', 'name': 'http_fetch', 'input': {}}]},
+            {'role': 'user', 'content': [{'type': 'tool_result', 'tool_use_id': 'x', 'content': '200 OK'}]},
+            {'role': 'assistant', 'content': 'The login posts to /api/session.'},
+            {'role': 'user', 'content': 'Any CSRF protection?'},
+            {'role': 'assistant', 'content': 'No CSRF token on that endpoint.'},
+        ]
+        turns = InteractiveSession._history_turns(history)
+        self.assertEqual(turns, [
+            ('Map the login flow', 'The login posts to /api/session.'),
+            ('Any CSRF protection?', 'No CSRF token on that endpoint.'),
+        ])
+        # The tool_result user message is not treated as a request.
+        self.assertEqual(len(turns), 2)
+
+    async def test_replay_history_renders_recap_and_respects_limits(self):
+        profile = load_profile('interactive')
+        output = []
+        session = InteractiveSession(profile, profile.llm, SimpleNamespace(targets=None, budget=1), [], output.append)
+        session.saved_history = []
+        for i in range(8):
+            session.saved_history += [{'role': 'user', 'content': f'request {i}'},
+                                      {'role': 'assistant', 'content': f'answer {i}'}]
+        session.replay_history(max_turns=3)
+        blob = '\n'.join(str(o) for o in output)
+        self.assertIn('Where we left off', blob)
+        self.assertIn('8 earlier turns', blob)
+        self.assertIn('5 older hidden', blob)
+        self.assertIn('request 7', blob)      # most recent shown
+        self.assertNotIn('request 4', blob)   # beyond the 3-turn window
+        # Nothing to replay on a fresh session.
+        output.clear()
+        session.saved_history = []
+        session.replay_history()
+        self.assertEqual(output, [])
+
     async def test_scope_rejects_ports_and_non_hostnames(self):
         for bad in ('20000', '502', 'iran电力.com', 'a.20000', '10.0.0.0/bad', 'http://x/y'):
             with self.assertRaises(ValueError):
