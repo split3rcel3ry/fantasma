@@ -1371,7 +1371,9 @@ def create_browser_tools(session) -> ToolRegistry:
     ))
 
     async def browser_evaluate(params: dict) -> Any:
-        js = params["js"]
+        js = params.get("js")
+        if not js:
+            return "Error: browser_evaluate needs a 'js' argument (the JavaScript to run), e.g. js=\"document.title\""
         result = await session.evaluate(js)
         text = json.dumps(result, default=str) if result is not None else "undefined"
         return text[:5000]

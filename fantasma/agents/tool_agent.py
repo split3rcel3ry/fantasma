@@ -1524,6 +1524,7 @@ class ToolAgent(BaseAgent):
         "url": {"target", "endpoint", "uri", "link"},
         "record_type": {"type", "rtype", "query_type"},
         "flags": {"options", "args", "arguments", "params"},
+        "js": {"script", "code", "expression", "javascript", "source"},
     }
 
     @staticmethod
