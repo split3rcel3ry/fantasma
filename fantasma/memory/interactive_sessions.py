@@ -78,3 +78,58 @@ class InteractiveSessionStore:
         if self.lease:
             self.lease.close()
             self.lease=None
+
+
+def _clip(value, limit):
+    text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False, default=str)
+    return text if len(text) <= limit else text[:limit] + '... (truncated)'
+
+
+def digest(data, full=False):
+    """A read-only, JSON-safe projection of a saved session snapshot.
+
+    Returns the parts worth recalling — scope, goal, journal, observations and
+    findings — never the raw conversation history (only its length). With
+    ``full=True`` the goal plan/updates and every journal/observation entry are
+    included; otherwise they are trimmed for a compact overview.
+    """
+    goal = data.get('goal') or {}
+    journal = data.get('journal') or []
+    observations = data.get('observations') or []
+    findings = (data.get('memory') or {}).get('findings') or []
+    out = {
+        'id': data.get('id'),
+        'profile': data.get('profile'),
+        'status': data.get('status', 'idle'),
+        'updated_at': data.get('updated_at'),
+        'scope': list(data.get('scope') or []),
+        'cost': round(data.get('cost', 0.0), 4),
+        'budget': data.get('budget'),
+        'history_entries': len(data.get('history') or []),
+        'finding_count': len(findings),
+    }
+    if goal:
+        out['goal'] = {
+            'objective': goal.get('objective'),
+            'status': goal.get('status'),
+            'progress': _clip(goal.get('progress', ''), 1500 if full else 400),
+            'criteria': goal.get('criteria') or [],
+        }
+        if full:
+            out['goal']['plan'] = goal.get('plan') or []
+            out['goal']['evidence'] = goal.get('evidence')
+            out['goal']['updates'] = goal.get('updates') or []
+    out['journal'] = [
+        {k: _clip(entry.get(k, ''), 600 if full else 200)
+         for k in ('question', 'conclusion', 'evidence', 'next_step', 'status') if entry.get(k)}
+        for entry in (journal if full else journal[-10:]) if isinstance(entry, dict)
+    ]
+    obs = observations if full else observations[-15:]
+    out['observations'] = [
+        {'name': o.get('name'), 'status': o.get('status'),
+         'input': _clip(o.get('input', ''), 400 if full else 120),
+         'output': _clip(o.get('output', ''), 1200 if full else 200)}
+        for o in obs if isinstance(o, dict)
+    ]
+    out['findings'] = [_clip(f, 1200) for f in findings]
+    return out

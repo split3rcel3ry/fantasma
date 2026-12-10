@@ -1768,6 +1768,112 @@ def create_session_tools(session_memory) -> ToolRegistry:
 
 
 # ---------------------------------------------------------------------------
+# Session reader tools (2) — read-only recall of past interactive sessions
+# ---------------------------------------------------------------------------
+
+
+def create_session_reader_tools(current_session_id: str | None = None, store=None) -> ToolRegistry:
+    """Create read-only tools for recalling the agent's own past sessions.
+
+    These never acquire the single-writer lease or save; they only call the
+    store's ``list()`` / ``load()`` read paths. Useful mid-run for recalling
+    what was tried against a target in an earlier session.
+
+    Args:
+        current_session_id: The id of the live session, flagged in listings so
+            the agent does not confuse it for a finished one.
+        store: Optional ``InteractiveSessionStore`` to reuse; a fresh one is
+            created (pointing at the default sessions directory) otherwise.
+    """
+    from fantasma.memory.interactive_sessions import InteractiveSessionStore, digest
+
+    registry = ToolRegistry()
+    _store = store or InteractiveSessionStore()
+
+    async def list_sessions(params: dict) -> Any:
+        limit = params.get("limit") or 20
+        records = _store.list()
+        if not records:
+            return "No saved interactive sessions yet."
+        items = []
+        for record in records[:limit]:
+            goal = record.get("goal") or {}
+            items.append({
+                "id": record.get("id"),
+                "updated_at": record.get("updated_at"),
+                "status": record.get("status", "idle"),
+                "scope": list(record.get("scope") or []),
+                "objective": goal.get("objective"),
+                "finding_count": len((record.get("memory") or {}).get("findings") or []),
+                "current": record.get("id") == current_session_id,
+            })
+        return {"count": len(records), "sessions": items}
+
+    registry.register(Tool(
+        name="list_sessions",
+        description=(
+            "List your own saved interactive sessions (most recent first), "
+            "read-only. Each entry has its id, scope, goal objective, status "
+            "and finding count. Use read_session with an id to see the detail. "
+            "The entry marked current:true is the session you are running in now."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "limit": {
+                    "type": "integer",
+                    "description": "Maximum sessions to return (default 20).",
+                },
+            },
+            "required": [],
+        },
+        handler=list_sessions,
+        category="session",
+    ))
+
+    async def read_session(params: dict) -> Any:
+        identifier = params.get("id") or "latest"
+        full = bool(params.get("full"))
+        try:
+            data = _store.load(identifier)
+        except ValueError as exc:
+            return str(exc)
+        result = digest(data, full=full)
+        if data.get("id") == current_session_id:
+            result["note"] = "This is your current session; its snapshot may lag the live state."
+        return result
+
+    registry.register(Tool(
+        name="read_session",
+        description=(
+            "Read one of your saved interactive sessions, read-only. Returns its "
+            "scope, goal, journal, recent tool observations and findings — but not "
+            "the raw conversation history (only its length). Pass id (or 'latest'); "
+            "set full:true for the complete goal plan and every journal/observation "
+            "entry. Use this to recall what was already tried against a target."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "id": {
+                    "type": "string",
+                    "description": "Session id from list_sessions, or 'latest'. Defaults to 'latest'.",
+                },
+                "full": {
+                    "type": "boolean",
+                    "description": "Return the full (untrimmed) journal, observations and goal plan.",
+                },
+            },
+            "required": [],
+        },
+        handler=read_session,
+        category="session",
+    ))
+
+    return registry
+
+
+# ---------------------------------------------------------------------------
 # Shared memory tools (5) — for swarm agents
 # ---------------------------------------------------------------------------
 

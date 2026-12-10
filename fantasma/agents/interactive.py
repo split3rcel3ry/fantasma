@@ -672,6 +672,9 @@ class InteractiveSession:
         self.agent.goal_max_idle_turns = self.profile.interaction.goal_max_idle_turns
         for tool in self.goal.tools():
             self.agent.tools.register(tool)
+        from fantasma.agents.tools import create_session_reader_tools
+        self.agent.tools.merge(create_session_reader_tools(
+            current_session_id=self.session_id, store=self.store))
         self.agent.on_scope_request = self.request_scope
         self.agent.history = list(self.saved_history)
         self.agent.journal.restore(self.saved_journal)
