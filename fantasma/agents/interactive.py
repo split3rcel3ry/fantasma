@@ -139,6 +139,8 @@ COMMANDS = (
     ('/scope deny', '', 'Deny the agent\'s pending scope request'),
     ('/status', '', 'Show scope, spend and finding count'),
     ('/model', '[PROVIDER] MODEL', 'Switch the LLM live (allowed any time; applies from the next model step)'),
+    ('/subagents', '[on|off|depth N|budget F]', 'Show or change sub-agent settings live'),
+    ('/subagents', 'list|collect', 'List running background sub-agents, or wait for and gather them'),
     ('/goal', '', 'Show the goal: criteria checklist, plan, progress, limits'),
     ('/goal set', '[--time 2h] [--spend 5] [--checkin 5] [--skip-plan] TEXT', 'Plan a goal for your approval, then work until it is done'),
     ('/goal approve', '', 'Start the proposed goal'),
@@ -364,6 +366,7 @@ class InteractiveSession:
         self.scope = self.parse_scope(getattr(args, 'targets', None) or '')
         self.scope_request = None
         self.agent = None
+        self.subagent_jobs = {}  # handle -> asyncio.Task for background sub-agents (shared with the spawn tool)
         self.browser = None
         self.task = None
         from fantasma.utils.terminal_activity import TerminalActivity
@@ -541,6 +544,63 @@ class InteractiveSession:
         self.save()
         return provider, model or 'provider default'
 
+    async def handle_subagents(self, arg):
+        """Console control for sub-agents: show/change settings, list and collect
+        background jobs. Settings changes are live via override_settings; the
+        spawn tool reads them at call time."""
+        from fantasma.config import get_settings, override_settings
+        settings = get_settings()
+        verb, _, rest = arg.partition(' ')
+        rest = rest.strip()
+        if not arg:
+            running = sum(1 for t in self.subagent_jobs.values() if not t.done())
+            self.write(
+                f"Sub-agents: {'on' if settings.subagents_enabled else 'off'} · "
+                f"depth {settings.subagent_max_depth} · "
+                f"budget {settings.subagent_budget_fraction:.0%} of remaining · "
+                f"{settings.subagent_max_iterations} iters · "
+                f"{settings.subagent_max_concurrent} concurrent\n"
+                f"Background jobs: {len(self.subagent_jobs)} ({running} running)\n"
+                "Change: /subagents on|off · /subagents depth N · /subagents budget F · "
+                "/subagents list · /subagents collect")
+        elif verb in ('on', 'off'):
+            override_settings(subagents_enabled=(verb == 'on'))
+            self.write(success(f'Sub-agents {verb}.'))
+        elif verb == 'depth':
+            try:
+                n = int(rest)
+                assert n >= 0
+            except (ValueError, AssertionError):
+                self.write(error('Usage: /subagents depth N  (N ≥ 0; 0 disables, 1 lets top-level agents spawn children)'))
+                return
+            override_settings(subagent_max_depth=n)
+            self.write(success(f'Sub-agent max depth: {n}.'))
+        elif verb == 'budget':
+            try:
+                frac = float(rest)
+                assert 0 <= frac <= 1
+            except (ValueError, AssertionError):
+                self.write(error('Usage: /subagents budget F  (0..1 fraction of the parent\'s remaining budget)'))
+                return
+            override_settings(subagent_budget_fraction=frac)
+            self.write(success(f'Sub-agent budget fraction: {frac:.0%} of remaining.'))
+        elif verb == 'list':
+            if not self.subagent_jobs:
+                self.write('No background sub-agents.')
+                return
+            lines = ['Background sub-agents:']
+            for handle, task in self.subagent_jobs.items():
+                lines.append(f'  {handle}: {"done" if task.done() else "running"}')
+            self.write('\n'.join(lines))
+        elif verb == 'collect':
+            tool = self.agent.tools.get('collect_subagents') if self.agent else None
+            if tool is None or not self.subagent_jobs:
+                self.write('No background sub-agents to collect.')
+                return
+            self.write(MarkdownMessage(json.dumps(await tool.handler({}), indent=2, default=str)))
+        else:
+            self.write(error('Usage: /subagents [on|off|depth N|budget F|list|collect]'))
+
     def model_finished(self, *args):
         self.activity.llm_finished(*args)
         self.save()
@@ -675,6 +735,14 @@ class InteractiveSession:
         from fantasma.agents.tools import create_session_reader_tools
         self.agent.tools.merge(create_session_reader_tools(
             current_session_id=self.session_id, store=self.store))
+        # Register whenever depth allows; the tool self-guards on subagents_enabled
+        # so /subagents on|off toggles it live without rebuilding the agent.
+        if settings.subagent_max_depth > 0:
+            from fantasma.agents.tools import create_subagent_tools
+            self.agent.tools.merge(create_subagent_tools(
+                llm_config=self.llm_config, shared_memory=self.memory, cost_tracker=self.cost,
+                methodology=self.profile.methodology, depth=0, parent_id='pentester',
+                budget_getter=lambda: self.agent.session_budget, state=self.subagent_jobs))
         self.agent.on_scope_request = self.request_scope
         self.agent.history = list(self.saved_history)
         self.agent.journal.restore(self.saved_journal)
@@ -1259,6 +1327,8 @@ class InteractiveSession:
                 else:
                     live = ' (applies from the next model step)' if self.task and not self.task.done() else ''
                     self.write(success(f'Model: {provider} / {model}{live}'))
+        elif text == '/subagents' or text.startswith('/subagents '):
+            await self.handle_subagents(text[len('/subagents'):].strip())
         elif text in ('/scope approve', '/scope deny'):
             pending = self.scope_request
             if pending is None or pending['future'].done():

@@ -77,6 +77,13 @@ class Settings(BaseSettings):
     num_teams: int = Field(default=2, description="Number of competing teams (group mode only)")
     ollama_per_agent: bool = Field(default=False, description="Spawn a separate Ollama instance per swarm agent for true parallel inference")
 
+    # Sub-agents (agent-initiated delegation via the spawn_subagent tool)
+    subagents_enabled: bool = Field(default=True, description="Allow an agent to spawn focused sub-agents via the spawn_subagent tool")
+    subagent_max_depth: int = Field(default=1, description="Levels of sub-agents allowed (1 = top-level agents spawn children, children cannot spawn further; 0 disables)")
+    subagent_budget_fraction: float = Field(default=0.25, description="Fraction of the parent's REMAINING budget a sub-agent may spend (0 = share the parent's full remaining budget)")
+    subagent_max_iterations: int = Field(default=40, description="Max agentic iterations for a spawned sub-agent")
+    subagent_max_concurrent: int = Field(default=4, description="Max sub-agents one parent may run at once in async mode")
+
     # Optional pluggable game-theory mechanisms, additive on top of the base
     # scoring (see memory/mechanisms.py). Empty = unmodified baseline, unchanged.
     mechanisms: str = Field(default="", description="Comma-separated mechanism names, e.g. 'first_finder_bonus,duplicate_escalation'")

@@ -219,6 +219,13 @@ class AgentTeam:
             from fantasma.agents.tools import create_graph_memory_tools
             agent.tools.merge(create_graph_memory_tools(self.graph))
 
+        if self.settings and self.settings.subagents_enabled and self.settings.subagent_max_depth > 0 and not self.dry_run:
+            from fantasma.agents.tools import create_subagent_tools
+            agent.tools.merge(create_subagent_tools(
+                llm_config=self._llm_config, shared_memory=self.shared_memory,
+                cost_tracker=self.cost_tracker, methodology=self.methodology,
+                depth=0, parent_id=agent_id, budget_getter=lambda a=agent: a.session_budget))
+
         if self.web_bridge:
             bridge = self.web_bridge
             agent.on_tool_start = lambda name, tool, inp, _id=agent_id: bridge.on_tool_start(_id, tool, inp)

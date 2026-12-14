@@ -7,6 +7,7 @@ registries for recon, scanning, discovery, and analysis agents.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 from dataclasses import dataclass, field
@@ -1946,6 +1947,189 @@ def create_session_reader_tools(current_session_id: str | None = None, store=Non
         },
         handler=read_checkpoint,
         category="session",
+    ))
+
+    return registry
+
+
+# ---------------------------------------------------------------------------
+# Sub-agent tools (2) — agent-initiated delegation
+# ---------------------------------------------------------------------------
+
+
+def create_subagent_tools(
+    *,
+    llm_config,
+    shared_memory,
+    cost_tracker,
+    methodology=None,
+    depth: int = 0,
+    parent_id: str = "agent",
+    budget_getter: Callable[[], float] | None = None,
+    state: dict | None = None,
+) -> ToolRegistry:
+    """Tools that let a running agent delegate focused work to child agents.
+
+    A sub-agent is a fresh ``PenTesterAgent`` that shares the parent's
+    SharedMemory (so its findings merge/dedup automatically) and cost tracker
+    (so its spend counts against the same budget, capped per-child). It runs
+    the agentic loop to completion and reports a summary back — synchronously
+    (``wait=true``) or in the background (``wait=false``, joined later with
+    ``collect_subagents``).
+
+    Recursion is governed by config: a child is built with ``depth+1`` and the
+    ``spawn_subagent`` tool refuses once ``depth >= subagent_max_depth``.
+    """
+    registry = ToolRegistry()
+    pending: dict[str, Any] = state if state is not None else {}  # handle -> asyncio.Task
+    counter = {"n": 0}
+
+    def _remaining_budget(settings) -> tuple[float, float]:
+        total = cost_tracker.get_total() if cost_tracker else 0.0
+        parent_budget = budget_getter() if budget_getter else getattr(settings, "session_budget", 0.0)
+        remaining = max(0.0, (parent_budget or 0.0) - total)
+        frac = getattr(settings, "subagent_budget_fraction", 0.0)
+        allow = remaining if not frac or frac <= 0 else remaining * frac
+        return total, allow
+
+    async def _build_child(task: str, target: str, settings) -> Any:
+        from fantasma.agents.pentester import PenTesterAgent
+        from fantasma.agents.llm_config import create_llm_for_agent
+        from fantasma.agents.messaging import MessageBus
+
+        llm = create_llm_for_agent("scanner", llm_config)
+        if llm is None or not getattr(llm, "supports_tool_use", False):
+            raise ValueError("no tool-capable worker LLM is configured for sub-agents")
+        counter["n"] += 1
+        child_id = f"{parent_id}.sub{counter['n']}"
+        child = PenTesterAgent(
+            agent_id=child_id,
+            bus=MessageBus(),
+            llm=llm,
+            shared_memory=shared_memory,
+            cost_tracker=cost_tracker,
+            methodology=methodology,
+            max_iterations=getattr(settings, "subagent_max_iterations", 40),
+        )
+        # Let the child delegate too, one level deeper (tool self-refuses at the cap).
+        child.tools.merge(create_subagent_tools(
+            llm_config=llm_config, shared_memory=shared_memory, cost_tracker=cost_tracker,
+            methodology=methodology, depth=depth + 1, parent_id=child_id, budget_getter=budget_getter,
+        ))
+        total, allow = _remaining_budget(settings)
+        child.session_budget = total + allow
+        child._allowed_domains = set(getattr(shared_memory, "allowed_domains", set()) or set()) or None
+        return child, child_id
+
+    def _summarize(child_id: str, result) -> dict:
+        return {
+            "subagent": child_id,
+            "success": getattr(result, "success", False),
+            "summary": _truncate(getattr(result, "reflection", "") or getattr(result, "data", "")),
+            "error": getattr(result, "error", "") or None,
+            "note": "Any findings were merged into shared memory.",
+        }
+
+    async def spawn_subagent(params: dict) -> Any:
+        from fantasma.config import get_settings
+        from fantasma.agents.messaging import TaskAssignment
+        settings = get_settings()
+        if not getattr(settings, "subagents_enabled", False):
+            return "Sub-agents are disabled (subagents_enabled=false)."
+        max_depth = getattr(settings, "subagent_max_depth", 1)
+        if depth >= max_depth:
+            return f"Sub-agent depth limit reached (depth {depth} >= max {max_depth}); do this work yourself."
+        task = (params.get("task") or "").strip()
+        if not task:
+            return "spawn_subagent needs a 'task' describing the focused work."
+        target = (params.get("target") or "").strip()
+        wait = params.get("wait", True)
+        total, allow = _remaining_budget(settings)
+        if allow <= 0:
+            return "No budget remaining for a sub-agent."
+
+        context = f"{task}\n\nFocus target: {target}" if target else task
+        assignment = TaskAssignment(agent_name=parent_id, task_type="subtask", context=context)
+
+        async def _go():
+            child, cid = await _build_child(task, target, settings)
+            result = await child.execute(assignment)
+            return _summarize(cid, result)
+
+        if wait:
+            try:
+                return await _go()
+            except ValueError as exc:
+                return f"Could not spawn sub-agent: {exc}"
+        # Async: cap concurrency, return a handle, join later with collect_subagents.
+        running = sum(1 for t in pending.values() if not t.done())
+        if running >= getattr(settings, "subagent_max_concurrent", 4):
+            return f"Too many sub-agents running ({running}); collect_subagents before spawning more."
+        counter["n"] += 1
+        handle = f"{parent_id}.job{counter['n']}"
+        pending[handle] = asyncio.ensure_future(_go())
+        return {"handle": handle, "status": "running", "task": _truncate(task),
+                "hint": "Call collect_subagents to get the result."}
+
+    registry.register(Tool(
+        name="spawn_subagent",
+        description=(
+            "Delegate a focused, bounded task to a child agent (e.g. 'enumerate "
+            "subdomains of X', 'verify this IDOR on /api/orders/{id}'). The child "
+            "shares your findings memory and a slice of the budget, runs on its own, "
+            "and reports a summary back. Set wait=true (default) to block and get "
+            "the result now, or wait=false to run it in the background and collect "
+            "it later with collect_subagents. Keep tasks narrow and self-contained."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "task": {"type": "string", "description": "The focused task for the sub-agent."},
+                "target": {"type": "string", "description": "Optional target/host to focus on."},
+                "wait": {"type": "boolean", "description": "Block for the result (true, default) or run in background (false)."},
+            },
+            "required": ["task"],
+        },
+        handler=spawn_subagent,
+        category="subagent",
+        risk_level="medium",
+    ))
+
+    async def collect_subagents(params: dict) -> Any:
+        handle = params.get("handle")
+        handles = [handle] if handle else list(pending.keys())
+        if not handles:
+            return "No background sub-agents to collect."
+        results = []
+        for h in handles:
+            task = pending.get(h)
+            if task is None:
+                results.append({"handle": h, "error": "unknown handle"})
+                continue
+            try:
+                results.append({"handle": h, **(await task)})
+            except Exception as exc:  # noqa: BLE001 - surface child failure to the model
+                results.append({"handle": h, "success": False, "error": str(exc)})
+            finally:
+                pending.pop(h, None)
+        return results
+
+    registry.register(Tool(
+        name="collect_subagents",
+        description=(
+            "Collect the results of background sub-agents started with "
+            "spawn_subagent(wait=false). Pass a handle for one, or omit it to wait "
+            "for and gather all outstanding ones."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "handle": {"type": "string", "description": "Specific sub-agent handle; omit to collect all."},
+            },
+            "required": [],
+        },
+        handler=collect_subagents,
+        category="subagent",
     ))
 
     return registry
