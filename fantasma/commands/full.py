@@ -9,6 +9,8 @@ _LLM_CHOICES = ["claude", "gemini", "ollama", "openai", "vertex"]
 ARGS = [
     Arg(("--resume-session",), dict(nargs="?", const="latest", default=None, metavar="ID",
         help="Restore an interactive session (omit ID for latest); waits for your next instruction")),
+    Arg(("--continue-session",), dict(nargs="?", const="latest", default=None, metavar="ID",
+        help="Fork a saved session (omit ID for latest) into a new id and open that, leaving the original snapshot untouched")),
     Arg(("--diagnostics",), dict(action="store_true", help="Show interactive console diagnostics (also enabled by global --verbose)")),
     Arg(("--interaction",), dict(choices=["batch", "terminal", "web"], default=None,
                                  help="Override terminal/batch interaction; legacy web enables the dashboard")),
@@ -166,6 +168,11 @@ async def _run(args, orchestrator, mcp_runtime) -> None:
     # as one bundle. Explicit CLI flags below still override it — a profile
     # sets DEFAULTS, not a hard lock.
     saved_session = None
+    if getattr(args, "continue_session", None) and not getattr(args, "resume_session", None):
+        from fantasma.memory.interactive_sessions import clone_session
+        forked = clone_session(args.continue_session)
+        print(f"Continuing from a fork of {args.continue_session} -> {forked} (original untouched)")
+        args.resume_session = forked
     if getattr(args, "resume_session", None):
         from fantasma.memory.interactive_sessions import InteractiveSessionStore
         saved_session = InteractiveSessionStore().load(args.resume_session)

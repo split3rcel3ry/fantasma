@@ -304,3 +304,51 @@ def delete_checkpoint(store: PersistentMemory, scan_id: int) -> None:
         store.conn.execute("DELETE FROM kv WHERE key=?", (f"run_name:{run_name}",))
     store.conn.commit()
     logger.info("Checkpoint deleted: scan=%d (%s)", scan_id, run_name or "no name")
+
+def checkpoint_digest(cp: "PipelineCheckpoint", full: bool = False) -> dict:
+    """A read-only, JSON-safe projection of a pipeline checkpoint.
+
+    Surfaces the worth-recalling parts — phase, programs, domains, targets,
+    findings and cost — without the full SharedMemory entry log (only its
+    count). With ``full=True`` the assignment context and every finding/domain
+    are included; otherwise they are trimmed.
+    """
+    from fantasma.memory.interactive_sessions import _clip
+
+    sm = cp.shared_memory or {}
+    session = cp.session or {}
+    findings = sm.get("findings") or []
+    programs = cp.selected_programs or []
+    domains = cp.all_domains or []
+
+    def _program_name(p: dict) -> str:
+        return p.get("name") or p.get("handle") or p.get("url") or p.get("platform") or "?"
+
+    out = {
+        "scan_id": cp.scan_id,
+        "run_name": cp.run_name,
+        "pipeline_mode": cp.pipeline_mode,
+        "phase": cp.phase,
+        "phase_completed": list(cp.phase_completed or []),
+        "created_at": cp.created_at,
+        "num_agents": cp.num_agents,
+        "budget": cp.budget,
+        "cost_spent": round(cp.cost_spent, 4),
+        "program_count": len(programs),
+        "programs": [_program_name(p) for p in programs if isinstance(p, dict)],
+        "domain_count": len(domains),
+        "domains": list(domains) if full else list(domains[:25]),
+        "direct_targets": list(cp.direct_targets) if cp.direct_targets else None,
+        "direct_program_url": cp.direct_program_url,
+        "targets_scanned": list(session.get("targets_scanned") or []),
+        "targets_skipped": list(session.get("targets_skipped") or []),
+        "entry_count": len(sm.get("entries") or []),
+        "finding_count": len(findings),
+        "findings": [_clip(f, 1200) for f in findings],
+    }
+    notes = session.get("notes") or {}
+    if notes:
+        out["notes"] = {k: _clip(v, 1000 if full else 300) for k, v in notes.items()}
+    if full and cp.assignment_context:
+        out["assignment_context"] = _clip(cp.assignment_context, 4000)
+    return out

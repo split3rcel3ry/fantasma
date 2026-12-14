@@ -1870,6 +1870,84 @@ def create_session_reader_tools(current_session_id: str | None = None, store=Non
         category="session",
     ))
 
+    async def list_checkpoints_tool(params: dict) -> Any:
+        from fantasma.memory.checkpoint import list_checkpoints
+        from fantasma.memory.store import PersistentMemory
+        store = PersistentMemory()
+        try:
+            rows = list_checkpoints(store)
+        finally:
+            store.close()
+        if not rows:
+            return "No saved pipeline checkpoints (swarm/lab runs)."
+        return {"count": len(rows), "checkpoints": rows}
+
+    registry.register(Tool(
+        name="list_checkpoints",
+        description=(
+            "List saved pipeline checkpoints — paused or crashed swarm/lab runs — "
+            "read-only, most recent first. Each has a scan_id, run_name, phase, "
+            "domain and finding counts. Use read_checkpoint with a scan_id for the "
+            "detail. These are separate from your interactive sessions."
+        ),
+        parameters={"type": "object", "properties": {}, "required": []},
+        handler=list_checkpoints_tool,
+        category="session",
+    ))
+
+    async def read_checkpoint(params: dict) -> Any:
+        from fantasma.memory.checkpoint import load_checkpoint, checkpoint_digest
+        from fantasma.memory.store import PersistentMemory
+        full = bool(params.get("full"))
+        scan_id = params.get("scan_id")
+        run_name = params.get("run_name")
+        store = PersistentMemory()
+        try:
+            cp = load_checkpoint(
+                store,
+                scan_id=int(scan_id) if scan_id is not None else None,
+                run_name=run_name,
+            )
+        except (TypeError, ValueError):
+            return f"Invalid scan_id: {scan_id!r} (expected an integer)."
+        finally:
+            store.close()
+        if cp is None:
+            return "No matching checkpoint found (try list_checkpoints)."
+        return checkpoint_digest(cp, full=full)
+
+    registry.register(Tool(
+        name="read_checkpoint",
+        description=(
+            "Read a saved pipeline checkpoint, read-only. Returns its phase, "
+            "programs, domains, scanned targets, findings and cost — but not the "
+            "full shared-memory entry log (only its count). Pass scan_id or "
+            "run_name (omit both for the latest); set full:true for all findings, "
+            "domains and the assignment context. Recall what a prior swarm/lab run "
+            "already covered."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "scan_id": {
+                    "type": "integer",
+                    "description": "Checkpoint scan_id from list_checkpoints.",
+                },
+                "run_name": {
+                    "type": "string",
+                    "description": "Human run name (e.g. 'bold-falcon-42'), as an alternative to scan_id.",
+                },
+                "full": {
+                    "type": "boolean",
+                    "description": "Return all findings, domains and the assignment context.",
+                },
+            },
+            "required": [],
+        },
+        handler=read_checkpoint,
+        category="session",
+    ))
+
     return registry
 
 

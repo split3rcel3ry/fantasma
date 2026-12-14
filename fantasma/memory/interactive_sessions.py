@@ -133,3 +133,18 @@ def digest(data, full=False):
     ]
     out['findings'] = [_clip(f, 1200) for f in findings]
     return out
+
+
+def clone_session(src_id, new_id=None, directory=None):
+    """Copy a saved session into a fresh id, leaving the original untouched.
+
+    Returns the new session id. ``new_id`` defaults to a random 16-hex id.
+    """
+    data = InteractiveSessionStore(directory).load(src_id)
+    writer = InteractiveSessionStore(directory)
+    new = writer.acquire(new_id)
+    try:
+        writer.save(dict(data, id=new, status='idle', pending_request=''))
+    finally:
+        writer.close()
+    return new
